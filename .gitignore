@@ -219,5 +219,8 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
-# working files
-week.txt
+# Your own projects stay out of git; only the sample project is tracked
+Projects/*
+!Projects/Example/
+.DS_Store
+.DS_Store
