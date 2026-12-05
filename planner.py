@@ -16,11 +16,14 @@ USAGE
   --today Oct10                        pretend today is another date (for testing)
   --import notes.txt [FOLDER] [--split]  make a project from notes.txt in Projects/, or in FOLDER
                                        (--split: one project per @ line)
-  --serve [--port 8765]                open the web page on the Projects folder next to planner.py (made if it's
+  --serve [--port 8765] [--host ADDR]  open the web page on the Projects folder next to planner.py (made if it's
                                        missing): one sub-folder per project (backlog.kf, quicknote.kf, habits.kf,
-                                       notes/, archive/YYYY.kf). Click the logo for the projects: All projects
+                                       notes/, archive/YYYY.kf). --host 0.0.0.0 serves the whole network (it
+                                       needs a password: --set-password). Click the logo for the projects: All projects
                                        (every backlog together) and each project's pages
-  --serve notes.txt [--port 8765]      the web page on that one file instead; Save writes back to it
+  --serve notes.txt [--port 8765] [--host ADDR]  the web page on that one file instead; Save writes back to it
+  --set-password                       ask for a password for the page: once set, the page asks for it
+                                       (kept hashed in .kafeen-login next to planner.py; delete that file to remove it)
                                        The page: tabs Projects / Timeline / People / Upcoming / Week;
                                        click a task's box, title or Who / Effort / Date / + cells
                                        to edit it (Tab moves between them), + Add task (with Who / Effort /
@@ -2087,8 +2090,112 @@ def apply_edit(text, req):
     return op(text, req["line"], req["value"], req.get("title"))
 
 
-def make_server(port, notes_path=None, portfolio=None):
-    """The local server (127.0.0.1 only). Port 0 picks a free port.
+# ---------- login (2.0.14): one password for the page, set with --set-password ----------
+#
+# The password is kept only as a salted PBKDF2 hash, in LOGIN_FILE next to planner.py (git-ignored, mode 600),
+# with a random secret that signs the session cookies. A cookie is "EXPIRY.SIGNATURE" (HMAC-SHA256 of the expiry),
+# so sessions survive a restart; setting a new password makes a new secret, which signs everyone out.
+
+LOGIN_FILE = os.path.join(os.path.dirname(os.path.realpath(__file__)), ".kafeen-login")
+LOGIN_ITERATIONS = 240_000
+LOGIN_DAYS = 30                  # how long a login lasts
+LOGIN_MIN = 1                    # any password but an empty one (the user's choice: short ones are fine)
+SESSION_COOKIE = "kafeen_session"
+
+
+def _pw_hash(password, salt, iterations):
+    import hashlib
+    return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt), iterations).hex()
+
+
+def set_password(path, password):
+    """Write the login file for `password` (a new salt and a new session secret). Raises ValueError if too short."""
+    import json
+    import secrets
+    if len(password) < LOGIN_MIN:
+        raise ValueError("the password can't be empty")
+    salt = secrets.token_hex(16)
+    data = {"salt": salt, "iterations": LOGIN_ITERATIONS, "hash": _pw_hash(password, salt, LOGIN_ITERATIONS),
+            "secret": secrets.token_hex(32)}
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+
+def load_login(path):
+    """The login file's settings, or None if no password is set. Raises ValueError if the file is damaged."""
+    import json
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return None
+    except (OSError, json.JSONDecodeError) as e:
+        raise ValueError(f"can't read {path}: {e}")
+    if not all(isinstance(data.get(k), str) for k in ("salt", "hash", "secret")) or type(data.get("iterations")) is not int:
+        raise ValueError(f"{path} is damaged: delete it and run  python planner.py --set-password")
+    return data
+
+
+def check_password(login, password):
+    import hmac
+    return isinstance(password, str) and hmac.compare_digest(_pw_hash(password, login["salt"], login["iterations"]), login["hash"])
+
+
+def _session_sig(login, expiry):
+    import hashlib
+    import hmac
+    return hmac.new(bytes.fromhex(login["secret"]), str(expiry).encode(), hashlib.sha256).hexdigest()
+
+
+def new_session(login, now=None):
+    """A session cookie value that is good for LOGIN_DAYS."""
+    import time
+    expiry = int((now or time.time()) + LOGIN_DAYS * 86400)
+    return f"{expiry}.{_session_sig(login, expiry)}"
+
+
+def session_ok(login, token, now=None):
+    import hmac
+    import time
+    exp, _, sig = (token or "").partition(".")
+    return exp.isdigit() and int(exp) > (now or time.time()) and hmac.compare_digest(sig, _session_sig(login, int(exp)))
+
+
+LOGIN_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KAFEEN Planner - log in</title>
+<style>
+:root { color-scheme: light dark; --bg: #f6f7f9; --panel: #fff; --ink: #1d2330; --muted: #5d6576; --line: #d9dde5; --accent: #3b6cf6; --bad: #c62828; }
+@media (prefers-color-scheme: dark) { :root { --bg: #14171d; --panel: #1d2129; --ink: #e6e9ef; --muted: #9aa3b2; --line: #333a46; --bad: #ff7b72; } }
+body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--ink);
+  font: 15px/1.4 -apple-system, "Segoe UI", system-ui, sans-serif; }
+form { width: min(320px, 88vw); padding: 28px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
+h1 { margin: 0 0 18px; font-size: 18px; letter-spacing: .12em; } h1 span { color: var(--muted); font-weight: 400; letter-spacing: 0; }
+input, button { box-sizing: border-box; width: 100%; font: inherit; padding: 9px 11px; border-radius: 8px; }
+input { border: 1px solid var(--line); background: var(--bg); color: var(--ink); }
+button { margin-top: 12px; border: 0; background: var(--accent); color: #fff; font-weight: 600; cursor: pointer; }
+p { margin: 10px 0 0; color: var(--bad); font-size: 13.5px; }
+</style></head>
+<body><form method="post" action="login">
+<h1>KAFEEN <span>Planner</span></h1>
+<input type="text" name="username" value="kafeen" autocomplete="username" hidden>
+<input type="password" name="password" placeholder="Password" aria-label="Password" autocomplete="current-password" autofocus required>
+<button type="submit">Log in</button>
+%MESSAGE%
+</form></body></html>
+"""
+
+
+def make_server(port, notes_path=None, portfolio=None, host="127.0.0.1", login=None):
+    """The server: 127.0.0.1 only unless `host` says otherwise (`--host 0.0.0.0`: every network interface, for a
+    trusted LAN; no Host/Origin check then). Port 0 picks a free port.
+
+    With `login` (from `load_login`), every request but the login page needs a session cookie: GET / without one
+    is sent to /login, anything else gets 401 {login: true}. POST /login (a form with `password`) sets the cookie;
+    POST /logout clears it. GET /api/session says whether a login is in use.
 
     With `portfolio` (a folder; `--serve` passes PROJECTS), GET /api/portfolio lists its projects, POST /api/portfolio
     makes, renames and deletes (moves to .trash) projects, sections and pages, and
@@ -2126,8 +2233,67 @@ def make_server(port, notes_path=None, portfolio=None):
         def _json(self, code, obj):
             self._send(code, json.dumps(obj).encode(), "application/json")
 
+        def _cookie(self):
+            from http.cookies import SimpleCookie, CookieError
+            try:
+                c = SimpleCookie(self.headers.get("Cookie", ""))
+            except CookieError:
+                return None
+            return c[SESSION_COOKIE].value if SESSION_COOKIE in c else None
+
+        def _authed(self):
+            """No password set, or a valid session cookie. Else answers (to /login, or 401) and returns False."""
+            if login is None or session_ok(login, self._cookie()):
+                return True
+            if self.command == "GET" and self.path.split("?")[0] in ("/", "/index.html"):
+                self._redirect("login")
+            else:
+                self._json(401, {"error": "log in first", "login": True})
+            return False
+
+        def _redirect(self, to, cookie=None):
+            self.send_response(303)
+            self.send_header("Location", to)
+            if cookie is not None:
+                self.send_header("Set-Cookie", cookie)
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def _login_page(self, code=200, message=""):
+            body = LOGIN_PAGE.replace("%MESSAGE%", f"<p role=\"alert\">{message}</p>" if message else "")
+            self._send(code, body.encode(), "text/html; charset=utf-8")
+
+        def _log_in(self):
+            """POST /login: a form with the password. Right: the session cookie and back to the page."""
+            import time
+            from urllib.parse import parse_qs
+            if login is None:
+                return self._redirect("./")
+            try:
+                length = int(self.headers.get("Content-Length", ""))
+                if not 0 <= length <= 4096:
+                    raise ValueError
+                form = parse_qs(self.rfile.read(length).decode("utf-8", "replace"))
+            except (ValueError, OSError):
+                return self._login_page(400, "Something went wrong: try again.")
+            if not check_password(login, form.get("password", [""])[0]):
+                time.sleep(1)                              # slows down guessing (outside the lock: others go on)
+                return self._login_page(401, "Wrong password.")
+            self._redirect("./", f"{SESSION_COOKIE}={new_session(login)}; Max-Age={LOGIN_DAYS * 86400}; "
+                                 "HttpOnly; SameSite=Strict" + self._secure())
+
+        def _secure(self):
+            """Behind an https proxy (X-Forwarded-Proto: https), the cookie is sent over https only."""
+            return "; Secure" if self.headers.get("X-Forwarded-Proto", "").lower() == "https" else ""
+
         def _trusted(self):
-            """Only this page may use the API: blocks other sites (Origin) and DNS rebinding (Host)."""
+            """Only this page may use the API: blocks other sites (Origin) and DNS rebinding (Host).
+            Not checked when `--host` opens the server to the network, or with a login (2.0.16): behind a proxy
+            (nginx at https://example.com/planner/) the Host and Origin are the proxy's, and the session cookie,
+            SameSite=Strict, is what keeps other sites out."""
+            if host != "127.0.0.1" or login is not None:
+                return True
             hosts = {f"localhost:{self.server.server_address[1]}", f"127.0.0.1:{self.server.server_address[1]}"}
             origin = self.headers.get("Origin")
             if self.headers.get("Host") in hosts and (origin is None or origin in {"http://" + h for h in hosts}):
@@ -2137,7 +2303,13 @@ def make_server(port, notes_path=None, portfolio=None):
 
         def do_GET(self):
             path = self.path.split("?")[0]
-            if path in statics:
+            if path == "/login":
+                return self._redirect("./") if login is None or session_ok(login, self._cookie()) else self._login_page()
+            if not self._authed():
+                return
+            if path == "/api/session":
+                self._json(200, {"login": login is not None})
+            elif path in statics:
                 name, ctype = statics[path]
                 self._send(200, (web / name).read_bytes(), ctype)
             elif path == "/api/portfolio":
@@ -2154,9 +2326,13 @@ def make_server(port, notes_path=None, portfolio=None):
                 self._send(404, b"not found", "text/plain")
 
         def do_POST(self):
+            if self.path == "/login":
+                return self._log_in()
+            if self.path == "/logout":
+                return self._redirect("login" if login else "./", f"{SESSION_COOKIE}=; Max-Age=0; HttpOnly; SameSite=Strict" + self._secure())
             if self.path not in ("/api/parse", "/api/edit", "/api/file", "/api/portfolio", "/api/archive"):
                 return self._send(404, b"not found", "text/plain")
-            if not self._trusted():
+            if not self._authed() or not self._trusted():
                 return
             if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
                 return self._json(415, {"error": "send JSON"})
@@ -2372,21 +2548,44 @@ def make_server(port, notes_path=None, portfolio=None):
         daemon_threads = True                          # a stuck request never keeps the program from exiting
         request_queue_size = 128                       # the default 5 resets connections when a browser opens a burst
 
-    return Server(("127.0.0.1", port), Handler)
+    return Server((host, port), Handler)
 
 
-def serve(port, notes_path=None, portfolio=None):
+def has_screen():
+    """Can a graphical browser open here? On Linux without DISPLAY / WAYLAND_DISPLAY (a headless box, SSH),
+    webbrowser.open would start a text browser like w3m that takes over the terminal (2.0.15)."""
+    if os.environ.get("BROWSER"):
+        return True                                    # the user chose one
+    if sys.platform.startswith("linux") or "bsd" in sys.platform:
+        return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    return True
+
+
+def serve(port, notes_path=None, portfolio=None, host="127.0.0.1"):
     import threading
     import webbrowser
 
-    server = make_server(port, notes_path, portfolio=portfolio)
+    local = host == "127.0.0.1"
+    try:
+        login = load_login(LOGIN_FILE)
+    except ValueError as e:
+        sys.exit(f"planner.py: {e}")
+    if login is None and not local:
+        sys.exit("planner.py: --host opens the page to the network, so it needs a password first.\n"
+                 "  Set one with:  python planner.py --set-password")
+    server = make_server(port, notes_path, portfolio=portfolio, host=host, login=login)
     url = f"http://localhost:{port}"
-    print(f"Planner running at {url}  (Ctrl-C to stop)")
+    print(f"Planner running at {url if local else f'http://{host}:{port}  (anyone on the network with the password can use it)'}  (Ctrl-C to stop)")
     if portfolio:
         print(f"Projects in {portfolio}")
     if notes_path:
         print(f"Editing {notes_path}" + ("" if os.path.exists(notes_path) else " (new file, created on first Save)"))
-    threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+    print("Login: on (password set with --set-password)" if login else "Login: off (set a password with --set-password)")
+    if local and has_screen():                         # a server on the network, or with no screen, is headless
+        threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+    elif local:
+        print(f"No screen here, so no browser was opened: open {url} in a browser on this computer,")
+        print("  or serve the network with  --host 0.0.0.0")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -2417,6 +2616,23 @@ def main(argv):
             set_today(today)
         except ValueError:
             sys.exit(f"planner.py: bad --today value {today!r} (use Oct12 or 2026-10-12)")
+    if "--set-password" in args:
+        import getpass
+        if len(args) != 1:
+            sys.exit("planner.py: use --set-password on its own")
+        try:
+            pw = getpass.getpass("New password for the page: ")
+            if pw != getpass.getpass("Again: "):
+                sys.exit("planner.py: the passwords don't match; nothing changed")
+            set_password(LOGIN_FILE, pw)
+        except (EOFError, KeyboardInterrupt):
+            sys.exit("\nplanner.py: nothing changed")
+        except ValueError as e:
+            sys.exit(f"planner.py: {e}; nothing changed")
+        except OSError as e:
+            sys.exit(f"planner.py: can't write {LOGIN_FILE}: {e}")
+        print(f"Password set (in {LOGIN_FILE}). Restart the server to use it; everyone must log in again.")
+        return
     if "--import" in args:
         split = "--split" in args
         if split:
@@ -2439,6 +2655,7 @@ def main(argv):
     if "--serve" in args:
         args.remove("--serve")
         port = take_option(args, "--port") or "8765"
+        host = take_option(args, "--host") or "127.0.0.1"
         if not port.isdigit() or not 0 < int(port) < 65536:
             sys.exit(f"planner.py: bad --port value {port!r}")
         if len(args) > 1 or any(a.lower() in VIEWS for a in args):
@@ -2448,7 +2665,7 @@ def main(argv):
                 os.makedirs(PROJECTS, exist_ok=True)
             except OSError as e:
                 sys.exit(f"planner.py: can't make the folder {PROJECTS!r}: {e.strerror or e}")
-            return serve(int(port), portfolio=PROJECTS)
+            return serve(int(port), portfolio=PROJECTS, host=host)
         notes = os.path.realpath(args[0])                      # follow a symlink to the real file
         if os.path.isdir(notes):
             sys.exit(f"planner.py: --serve takes no folder: your projects live in {PROJECTS}")
@@ -2458,7 +2675,7 @@ def main(argv):
             read_notes(notes)
         except (OSError, UnicodeDecodeError) as e:
             sys.exit(f"planner.py: can't read {args[0]!r}: {e}")
-        return serve(int(port), notes)
+        return serve(int(port), notes, host=host)
     for a in args:
         if a.lower() in VIEWS:
             chosen.append(a.lower())

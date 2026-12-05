@@ -39,6 +39,34 @@ const state = { mode: store.get("mode", "plain"), tab: store.get("tab", "project
   log("debug", "on; turn off with localStorage.removeItem('debug') and leave ?debug=1 off the address");
 })();
 
+/* ---------- login: with a password set (--set-password), a request without a session gets 401 {login}: go and log in.
+   (Unsaved text is kept as a draft in this browser, so it comes back after logging in.) ---------- */
+(function () {
+  const before = window.fetch.bind(window);
+  window.fetch = async (url, opts) => {
+    const r = await before(url, opts);
+    if (r.status === 401 && /(^|\/)api\//.test(String(url))) {
+      let d = {};
+      try { d = await r.clone().json(); } catch (e) {}
+      if (d.login) { window.removeEventListener("beforeunload", warnUnsaved); location.href = "login"; }
+    }
+    return r;
+  };
+})();
+async function showLogout() {                       // ⋯ Log out, only when the server asks for a password
+  try {
+    const r = await fetch("api/session");
+    if (r.ok && (await r.json()).login) $("logoutWrap").classList.remove("hidden");
+  } catch (e) {}
+}
+$("logout").onclick = async () => {
+  closePops();
+  if (typeof leaveFile === "function") await leaveFile();   // save the page first
+  try { await fetch("logout", { method: "POST" }); } catch (e) {}
+  window.removeEventListener("beforeunload", warnUnsaved);
+  location.href = "login";
+};
+
 /* ---------- small DOM helper (text is always set as text, never as HTML) ---------- */
 function h(tag, cls, ...kids) {
   const n = document.createElement(tag);
@@ -162,7 +190,7 @@ function setFile(text, version) {                           // the page now matc
   showFile();
 }
 
-async function fileApi(body, path = "/api/file") {
+async function fileApi(body, path = "api/file") {
   const r = await fetch(path, body ? { method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body) } : {});
   let d;
@@ -170,7 +198,7 @@ async function fileApi(body, path = "/api/file") {
   return [r, d];
 }
 // The file as it is on disk now.
-const fetchFile = f => state.folio ? fileApi(null, "/api/file?path=" + encodeURIComponent(f.path)) : fileApi();
+const fetchFile = f => state.folio ? fileApi(null, "api/file?path=" + encodeURIComponent(f.path)) : fileApi();
 
 function useFile(d) {                                       // show this file (from /api/file) in the text box
   state.file = { name: d.name, path: d.path, version: d.version, saved: nl(d.text) };
@@ -201,7 +229,7 @@ async function startFileMode() {
   if (!r.ok) return showFile();
   if (d.name) return useFile(d);                            // a file given on the command line: just that one
   let folio = [{ ok: false }, {}];
-  try { folio = await fileApi(null, "/api/portfolio"); } catch (e) {}
+  try { folio = await fileApi(null, "api/portfolio"); } catch (e) {}
   if (folio[0].ok && folio[1].name) return startPortfolio(folio[1]);   // python planner.py --serve: the Projects folder
 }
 
@@ -253,7 +281,8 @@ window.addEventListener("focus", async () => {              // pick up edits mad
   if (!r.ok || state.file !== f || f.saving || d.version === f.version) return;
   if (unsaved()) conflict(); else setFile(d.text, d.version);
 });
-window.addEventListener("beforeunload", e => { if (unsaved()) { e.preventDefault(); e.returnValue = ""; } });
+function warnUnsaved(e) { if (unsaved()) { e.preventDefault(); e.returnValue = ""; } }
+window.addEventListener("beforeunload", warnUnsaved);
 document.addEventListener("keydown", e => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") { e.preventDefault(); save(); }
   if (e.key === "Escape") { closePops(); if (document.body.classList.contains("drawer-open")) openDrawer(false); }
@@ -346,7 +375,7 @@ async function render(relayout) {
   const ctl = state.ctl = new AbortController();
   try {
     const when = { today: $("today").value.trim() || null, period: archiveYear() ? null : state.period, planner: planFor(), year: archiveYear(), habits: isHabitsPage() };
-    const r = await fetch("/api/parse", { method: "POST", headers: { "Content-Type": "application/json" },
+    const r = await fetch("api/parse", { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify(state.all ? { all: true, ...when } : { text: editor.value, name: folioName(), ...when }), signal: ctl.signal });
     const data = await r.json();
     if (seq !== state.seq) return;
@@ -392,7 +421,7 @@ async function editTask(t, op, value, btn, done) {   // -> true if the text chan
   const when = { today: $("today").value.trim() || null, period: archiveYear() ? null : state.period, planner: planFor(), year: archiveYear(), habits: isHabitsPage() };
   try {
     if (state.all) {                                     // All projects: the server edits the task's backlog on disk
-      const r = await fetch("/api/edit", { method: "POST", headers: { "Content-Type": "application/json" },
+      const r = await fetch("api/edit", { method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ path: t.path, version: state.data.versions[t.path], all: true, line: t.line, title: t.title, op, value, ...when }) });
       const res = await r.json();
       if (!r.ok) throw new Error(res.conflict ? "that project changed on disk; the view is up to date now, so try again" : res.error || r.statusText);
@@ -402,7 +431,7 @@ async function editTask(t, op, value, btn, done) {   // -> true if the text chan
       plannerView();
       return true;
     }
-    const r = await fetch("/api/edit", { method: "POST", headers: { "Content-Type": "application/json" },
+    const r = await fetch("api/edit", { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ text: before, name: folioName(), line: t.line, title: t.title, op, value, ...when }) });
     const res = await r.json();
     if (editor.value !== before) return render(false);          // typed meanwhile: drop the edit
@@ -434,13 +463,18 @@ function editCell(cell, placeholder, initial, apply, wide, fill, tab) {   // fil
   };
   input.onblur = close;
   input.onclick = e => e.stopPropagation();
-  const row = cell.closest(".task, .hrow");        // float over the cell's line, right edge on the cell's right edge
+  const row = cell.closest(".task, .hrow, .wcard, .wline");   // float over the cell's line, right edge on the cell's right edge
   const r = row.getBoundingClientRect(), c = cell.getBoundingClientRect();
   box.style.top = (c.top - r.top) + "px"; box.style.height = c.height + "px";
   box.style.right = Math.max(0, r.right - c.right) + "px";
   input.style.maxWidth = Math.max(80, r.width) + "px";
   if (fill) { box.style.left = Math.max(0, c.left - r.left) + "px"; box.style.right = "8px"; }
+  const small = fill && row.matches(".wcard, .wline") && r.width < 280;   // a calendar card: a wider box, kept in the window
+  if (small) { box.style.left = "0"; box.style.right = "auto"; input.style.width = input.style.maxWidth = "280px"; }
   row.append(box);
+  if (small && box.getBoundingClientRect().right > (row.closest(".pane") || document.body).getBoundingClientRect().right - 8) {
+    box.style.left = "auto"; box.style.right = "0";              // the last column: open leftwards
+  }
   if (!fill && box.getBoundingClientRect().left < r.left) {  // a narrow pane: it would stick out on the left, so keep it inside the row
     box.style.right = "auto"; box.style.left = "0";
   }
@@ -815,8 +849,13 @@ function plannerView() {
   for (const [id, label] of TABS) {
     const b = h("button", "tab" + (id === state.tab ? " on" : ""), label);
     b.onclick = () => {
+      const back = state.all && state.tab === "planner" && id !== "planner" && state.back;
       state.tab = id; store.set("tab", id);
-      if (id === "planner" && state.folio && !state.all) return showAll();   // a portfolio has one Planner, for every project
+      if (back) return openPage(back);               // the Planner was opened from a project's page: its other tabs go back there
+      if (id === "planner" && state.folio && !state.all) {   // a portfolio has one Planner, for every project
+        state.back = state.file && state.file.path;
+        return showAll();
+      }
       plannerView(); drawDrawer();
     };
     tabs.push(b);
@@ -1003,7 +1042,7 @@ async function archiveOp(body, target, year) {
   const seq = ++state.seq;
   let res;
   try {
-    const r = await fetch("/api/archive", { method: "POST", headers: { "Content-Type": "application/json" },
+    const r = await fetch("api/archive", { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ...body, path, version, archive_year: year, all: !!state.all, name: folioName(),
         today: $("today").value.trim() || null, period: state.period, planner: planFor() }) });
     res = await r.json();
@@ -1254,11 +1293,47 @@ let dragged = null;                              // the task being dragged (this
 function inColumn(t, c, pl) {                    // is the task planned for this column (or a part of it)?
   return !!t.plan && PLAN_RANK[t.plan_kind] <= PLAN_RANK[pl.column_kind] && c.start <= t.plan && t.plan_end <= c.end;
 }
-function planPick(cell, t, pl) {                 // the column list (Mon … Sat/Sun, weeks, months, trimesters), and Unplan
+const RENAME = "\u0001rename", RESIZE = "\u0001size";   // planPick's own entries (never a column token)
+function planPick(cell, t, pl) {                 // the column list (Mon … Sat/Sun, weeks, months, trimesters), Unplan, Rename, Size
   const here = pl.columns.find(c => inColumn(t, c, pl));
   const cols = pl.columns.filter(c => c.ok);
+  const card = cell.closest(".wcard, .wline");    // on the calendar: the task's name and size can be changed here too
   pickCell(cell, "Plan for", [...cols.map(c => ({ value: c.token, text: c.head, note: c.today ? "now" : "" })),
-    ...(t.plan ? [{ value: "", text: "Unplan", note: t.plan_label }] : [])], here ? here.token : null, v => planTask(t, v, pl));
+    ...(t.plan ? [{ value: "", text: "Unplan", note: t.plan_label }] : []),
+    ...(card ? [{ value: RENAME, text: "Rename…", note: "the task's text" },
+      { value: RESIZE, text: "Size…", note: t.effort ? t.effort.toUpperCase() + " · " + pts(t.points) : "none" }] : [])],
+    here ? here.token : null, v => {
+      if (v === RENAME) return renameTask(card, t);
+      if (v === RESIZE) return pickEffort(card.querySelector(".weff") || cell, t);
+      planTask(t, v, pl);
+    });
+}
+function renameTask(card, t) {                   // edit a calendar card's text (tokens and all), like a task row's title
+  if (typeof t.text !== "string") {
+    state.msg = { text: "To edit a task's text, restart the server (python3 planner.py --serve).", bad: true };
+    return showToast();
+  }
+  card.draggable = false;                         // so the text in the box can be selected with the mouse
+  editCell(card.querySelector(".wt") || card, "task, like  draft (KA) (m) Oct24", t.text, v => {
+    v = v.trim();
+    if (v && v !== t.text) editTask(t, "text", v, null, `Changed "${t.title}".`);
+  }, false, true);
+  const input = card.querySelector(".editbox input");
+  if (input) input.addEventListener("blur", () => { card.draggable = true; });
+}
+function pickEffort(cell, t) {                   // the size list (XS … XL, None) under a calendar badge (op effort)
+  pickCell(cell, "Effort", [...EFFORTS.map(([v, n]) => ({ value: v, text: v.toUpperCase(), note: pts(n), badge: true })),
+    { value: "", text: "None" }], t.effort || "", v => {
+    if (v === (t.effort || "")) return;
+    editTask(t, "effort", v, null, v ? `Set the effort of "${t.title}" to ${v.toUpperCase()}.` : `Cleared the effort of "${t.title}".`);
+  });
+}
+function effortBadge(t) {                        // a calendar item's size: the badge (or a faint "size"); click to change it
+  const b = h("button", "weff", t.effort ? span("eff", t.effort.toUpperCase()) : span("add", "size"));
+  b.title = t.effort ? `effort: ${pts(t.points)}. Click to change` : "Set effort: XS, S, M, L or XL";
+  b.setAttribute("aria-label", b.title);
+  b.onclick = e => { e.stopPropagation(); pickEffort(b, t); };
+  return b;
 }
 function planTask(t, token, pl) {
   const col = pl.columns.find(c => c.token === token), was = pl.columns.find(c => inColumn(t, c, pl));
@@ -1329,7 +1404,8 @@ function weekItem(cls, t, w, extra) {           // a planned task: status, ☆, 
   const body = h("span", "wbody", span("wt", t.title), ...extra);
   const el = h("div", cls + " s-" + t.status + (t.notable ? " notable" : ""), statusBox(t), starButton(t, w), body);
   el.dataset.line = t.line;
-  el.title = projLabel({ name: t.project, folder: t.folder }) + "  " + t.title + (t.plan ? "  · planned " + t.plan_label : "") + "  (line " + t.line + ")";
+  el.title = projLabel({ name: t.project, folder: t.folder }) + "  " + t.title + (t.effort ? "  · " + t.effort.toUpperCase() + " (" + pts(t.points) + ")" : "")
+    + (t.plan ? "  · planned " + t.plan_label : "") + "  (line " + t.line + "). Click to plan, rename or size it";
   el.onclick = e => {
     if ($("viewPane").classList.contains("jump") || e.target.closest("button")) return;   // Edit alongside: the click jumps instead
     e.stopPropagation(); planPick(el, t, w);
@@ -1462,11 +1538,13 @@ function vPlanner(d) {
   const unit = PLAN_UNIT[pl.kind], where = pl.current ? "this " + unit : pl.label;
   const chips = projectChips(d);
   if (chips) out.append(chips);
-  const meta = t => span("wmeta", projLabel({ name: t.project, folder: t.folder }) + (t.effort ? " · " + t.effort.toUpperCase() : "")
-    + (t.plan_kind !== pl.column_kind ? " · " + t.plan_label : ""));
+  const meta = t => {                             // the size badge first; with no size, a faint "size" at the end (on hover)
+    const text = projLabel({ name: t.project, folder: t.folder }) + (t.plan_kind !== pl.column_kind ? " · " + t.plan_label : "");
+    return h("span", "wmeta", ...(t.effort ? [effortBadge(t), text] : [text, effortBadge(t)]));
+  };
   const prios = pl.priorities.filter(on);         // Top priorities for exactly this period
   const top = h("div", "wprio", h("h4", "grp", "Top priorities", span("when", " " + where)));
-  if (prios.length) top.append(...prios.map(t => weekItem("wline", t, pl, [span("wd", projLabel({ name: t.project, folder: t.folder }))])));
+  if (prios.length) top.append(...prios.map(t => weekItem("wline", t, pl, [effortBadge(t), span("wd", projLabel({ name: t.project, folder: t.folder }))])));
   else top.append(h("div", "wempty", pl.star.ok ? `Mark a task with ☆ to make it a top priority for ${where}.`
     : pl.kind === "year" ? "Year priorities can be marked for this year only." : "Too far away to mark priorities (the notes have no years)."));
   out.append(top);
@@ -1489,7 +1567,7 @@ function vPlanner(d) {
     sum.title = `${pts(done)} done of ${pts(total)} planned`;
     side.append(h("div", "wproj", h("div", "wpname", projLabel(g)),
       ...starFirst(g.tasks, pl).map(t => { const c = pl.columns.find(x => inColumn(t, x, pl));
-        return weekItem("wline", t, pl, [span("wd", c && t.plan_kind === pl.column_kind ? c.head.split(" ")[0] : t.plan_label)]); }),
+        return weekItem("wline", t, pl, [effortBadge(t), span("wd", c && t.plan_kind === pl.column_kind ? c.head.split(" ")[0] : t.plan_label)]); }),
       sum));
   }
   if (!groups.length) side.append(h("div", "wempty", d.filtered ? "Nothing planned matches." : "Nothing planned yet."));
@@ -1636,13 +1714,13 @@ dNew.onclick = () => ask(dNew.parentNode, "project name", "", 0, async v => {
 }, true);
 
 async function folioOp(body) {                     // POST /api/portfolio; -> the new path (the tree is updated)
-  const [r, d] = await fileApi(body, "/api/portfolio");
+  const [r, d] = await fileApi(body, "api/portfolio");
   if (!r.ok) throw new Error(d.error || r.statusText);
   state.folio = d.tree;
   return d.path;
 }
 async function refreshFolio() {                     // the folder may have changed outside the page
-  try { const [r, d] = await fileApi(null, "/api/portfolio"); if (r.ok && d.name) state.folio = d; } catch (e) {}
+  try { const [r, d] = await fileApi(null, "api/portfolio"); if (r.ok && d.name) state.folio = d; } catch (e) {}
 }
 
 /* a one-line form in the drawer (new or rename): Enter submits (a refusal is shown on the field), Esc or leaving cancels */
@@ -1731,7 +1809,7 @@ function drawDrawer() {
   const opened = foldSet("folioOpen");
   dTitle.textContent = f.name; dTitle.title = "Each folder in " + f.name + " is a project";
   const plan = state.all && state.tab === "planner";
-  const toTab = tab => () => { state.tab = tab; store.set("tab", tab); showAll(); };
+  const toTab = tab => () => { state.tab = tab; store.set("tab", tab); state.back = null; showAll(); };
   const rows = [dRow(0, PLANNER_ICON, "Planner", { active: here === "" && plan, go: toTab("planner"), title: "Plan every project's tasks by year, season, month or week" }),
     dRow(0, ALL_ICON, "All projects", { active: here === "" && !plan, go: toTab(state.tab === "planner" ? "projects" : state.tab),
       title: "Every project's backlog together" }),
@@ -1803,14 +1881,15 @@ async function startPortfolio(tree) {
 async function openPage(path) {                      // show one of a project's files in the text box (autosaved)
   await leaveFile();
   let r, d;
-  try { [r, d] = await fileApi(null, "/api/file?path=" + encodeURIComponent(path)); }
+  try { [r, d] = await fileApi(null, "api/file?path=" + encodeURIComponent(path)); }
   catch (e) { r = { ok: false }; d = { error: "can't reach the planner server" }; }
   if (!r.ok) {
     state.msg = { text: "Can't open " + baseName(path) + ": " + (d.notOpen ? "it isn't in the portfolio any more" : d.error), bad: true, anyMode: true };
     await refreshFolio(); drawDrawer();
     return showToast();
   }
-  state.all = false;
+  state.all = false; state.back = null;
+  if (state.tab === "planner") { state.tab = "projects"; store.set("tab", "projects"); }   // a page's Planner tab is the shared Planner: show the page's own tasks
   state.mode = modeOf(path); store.set("mode", state.mode);
   store.set("folioActive", path);
   useFile(d);
@@ -1871,3 +1950,4 @@ function folioWelcome() {                            // an empty page, or All pr
 if (!["plain", "planner", "markdown"].includes(state.mode)) state.mode = "plain";
 render(true);
 startFileMode();
+showLogout();
