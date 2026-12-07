@@ -39,6 +39,34 @@ const state = { mode: store.get("mode", "plain"), tab: store.get("tab", "project
   log("debug", "on; turn off with localStorage.removeItem('debug') and leave ?debug=1 off the address");
 })();
 
+/* ---------- login: with a password set (--set-password), a request without a session gets 401 {login}: go and log in.
+   (Unsaved text is kept as a draft in this browser, so it comes back after logging in.) ---------- */
+(function () {
+  const before = window.fetch.bind(window);
+  window.fetch = async (url, opts) => {
+    const r = await before(url, opts);
+    if (r.status === 401 && /(^|\/)api\//.test(String(url))) {
+      let d = {};
+      try { d = await r.clone().json(); } catch (e) {}
+      if (d.login) { window.removeEventListener("beforeunload", warnUnsaved); location.href = "login"; }
+    }
+    return r;
+  };
+})();
+async function showLogout() {                       // ⋯ Log out, only when the server asks for a password
+  try {
+    const r = await fetch("api/session");
+    if (r.ok && (await r.json()).login) $("logoutWrap").classList.remove("hidden");
+  } catch (e) {}
+}
+$("logout").onclick = async () => {
+  closePops();
+  if (typeof leaveFile === "function") await leaveFile();   // save the page first
+  try { await fetch("logout", { method: "POST" }); } catch (e) {}
+  window.removeEventListener("beforeunload", warnUnsaved);
+  location.href = "login";
+};
+
 /* ---------- small DOM helper (text is always set as text, never as HTML) ---------- */
 function h(tag, cls, ...kids) {
   const n = document.createElement(tag);
@@ -162,7 +190,7 @@ function setFile(text, version) {                           // the page now matc
   showFile();
 }
 
-async function fileApi(body, path = "/api/file") {
+async function fileApi(body, path = "api/file") {
   const r = await fetch(path, body ? { method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body) } : {});
   let d;
@@ -170,7 +198,7 @@ async function fileApi(body, path = "/api/file") {
   return [r, d];
 }
 // The file as it is on disk now.
-const fetchFile = f => state.folio ? fileApi(null, "/api/file?path=" + encodeURIComponent(f.path)) : fileApi();
+const fetchFile = f => state.folio ? fileApi(null, "api/file?path=" + encodeURIComponent(f.path)) : fileApi();
 
 function useFile(d) {                                       // show this file (from /api/file) in the text box
   state.file = { name: d.name, path: d.path, version: d.version, saved: nl(d.text) };
@@ -202,7 +230,7 @@ async function startFileMode() {
   if (!r.ok) return showFile();
   if (d.name) return useFile(d);                            // a file given on the command line: just that one
   let folio = [{ ok: false }, {}];
-  try { folio = await fileApi(null, "/api/portfolio"); } catch (e) {}
+  try { folio = await fileApi(null, "api/portfolio"); } catch (e) {}
   if (folio[0].ok && folio[1].name) return startPortfolio(folio[1]);   // python planner.py --serve: the Projects folder
 }
 
@@ -613,13 +641,18 @@ function editCell(cell, placeholder, initial, apply, wide, fill, tab) {   // fil
   };
   input.onblur = close;
   input.onclick = e => e.stopPropagation();
-  const row = cell.closest(".task, .hrow");        // float over the cell's line, right edge on the cell's right edge
+  const row = cell.closest(".task, .hrow, .wcard, .wline");   // float over the cell's line, right edge on the cell's right edge
   const r = row.getBoundingClientRect(), c = cell.getBoundingClientRect();
   box.style.top = (c.top - r.top) + "px"; box.style.height = c.height + "px";
   box.style.right = Math.max(0, r.right - c.right) + "px";
   input.style.maxWidth = Math.max(80, r.width) + "px";
   if (fill) { box.style.left = Math.max(0, c.left - r.left) + "px"; box.style.right = "8px"; }
+  const small = fill && row.matches(".wcard, .wline") && r.width < 280;   // a calendar card: a wider box, kept in the window
+  if (small) { box.style.left = "0"; box.style.right = "auto"; input.style.width = input.style.maxWidth = "280px"; }
   row.append(box);
+  if (small && box.getBoundingClientRect().right > (row.closest(".pane") || document.body).getBoundingClientRect().right - 8) {
+    box.style.left = "auto"; box.style.right = "0";              // the last column: open leftwards
+  }
   if (!fill && box.getBoundingClientRect().left < r.left) {  // a narrow pane: it would stick out on the left, so keep it inside the row
     box.style.right = "auto"; box.style.left = "0";
   }
@@ -1070,8 +1103,13 @@ function plannerView() {
   for (const [id, label] of TABS) {
     const b = h("button", "tab" + (id === state.tab ? " on" : ""), label);
     b.onclick = () => {
+      const back = state.all && state.tab === "planner" && id !== "planner" && state.back;
       state.tab = id; store.set("tab", id);
-      if (id === "planner" && state.folio && !state.all) return showAll();   // a portfolio has one Planner, for every project
+      if (back) return openPage(back);               // the Planner was opened from a project's page: its other tabs go back there
+      if (id === "planner" && state.folio && !state.all) {   // a portfolio has one Planner, for every project
+        state.back = state.file && state.file.path;
+        return showAll();
+      }
       plannerView(); drawDrawer();
     };
     tabs.push(b);
@@ -2209,7 +2247,7 @@ dNew.onclick = () => ask(dNew.parentNode, "project name", "", 0, async v => {
 }, true);
 
 async function folioOp(body) {                     // POST /api/portfolio; -> the new path (the tree is updated)
-  const [r, d] = await fileApi(body, "/api/portfolio");
+  const [r, d] = await fileApi(body, "api/portfolio");
   if (!r.ok) throw new Error(d.error || r.statusText);
   setFolio(d.tree);
   return d.path;
@@ -2425,7 +2463,7 @@ async function startPortfolio(tree) {
 async function openPage(path) {                      // show one of a project's files in the text box (autosaved)
   await leaveFile();
   let r, d;
-  try { [r, d] = await fileApi(null, "/api/file?path=" + encodeURIComponent(path)); }
+  try { [r, d] = await fileApi(null, "api/file?path=" + encodeURIComponent(path)); }
   catch (e) { r = { ok: false }; d = { error: "can't reach the planner server" }; }
   if (!r.ok) {
     state.msg = { text: "Can't open " + baseName(path) + ": " + (d.notOpen ? "it isn't in the portfolio any more" : d.error), bad: true, anyMode: true };
@@ -2505,3 +2543,4 @@ function folioWelcome() {                            // an empty page, or All pr
 if (!["plain", "planner", "markdown"].includes(state.mode)) state.mode = "plain";
 render(true);
 startFileMode();
+showLogout();

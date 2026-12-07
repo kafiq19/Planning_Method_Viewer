@@ -169,6 +169,10 @@ Three files with no dependencies: the markup, the styles and the script (split i
 
 **Fewer redraws** (2.0.12): `render` waits 400 ms after typing before asking the server (`schedule`), aborts the previous `/api/parse` it still has in flight (`state.ctl`, an `AbortController`), and leaves the view alone when the answer equals the data already drawn for the same page, tab and mode and no new message is waiting (`unchanged`, `state.shown` `{key, data, msg}`, set at the end of `plannerView`; 2.1.7: without `msg`, a refused edit's or a failed Undo's message never showed), so focus, scroll and open editors survive a refresh that changed nothing.
 
+**Login** (2.0.14): `fetch` is wrapped so a 401 `{login}` from `api/*` goes to `login` (relative, 2.0.16) (drafts keep unsaved text); **Log out** in ⋯ (`#logoutWrap`, shown when `GET /api/session` says `login`) saves the page (`leaveFile`), posts `/logout` and goes to `/login`.
+
+**Backlog and the Planner tab** (2.0.14): `openPage` turns a stored `planner` tab into `projects`, so a project's page never opens on its own single-page Planner. The Planner tab on a page remembers the page (`state.back`) before `showAll`; in that Planner, another tab returns to it (`openPage(state.back)`) instead of All projects. The drawer's Planner / All projects and `openPage` clear `state.back`.
+
 **Debug log** (2.0.11): open the page with `?debug=1` (or `localStorage` `debug` = `1`) and a small overlay (`#debugLog`) plus the console list each request's status and time (`SLOW` over 1 s, `FAIL`) and any uncaught error or rejected promise. It only wraps `fetch`; off by default.
 
 **Polish:** grey text and the overdue red pass 4.5:1 contrast on white and on the row hover colour; keyboard focus shows an accent outline (`:focus-visible`); under 720px wide the panes stack, the tool row wraps, and a task's Who / Effort / Date move onto a line under its title. With no tasks, Planner mode shows a short hint (`welcome()`; on a project page `folioWelcome`).

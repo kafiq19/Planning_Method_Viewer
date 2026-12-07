@@ -3691,6 +3691,60 @@ def make_server(port, notes_path=None, portfolio=None, host="127.0.0.1", hub=Fal
         def _json(self, code, obj):
             self._send(code, json.dumps(obj).encode(), "application/json")
 
+        def _cookie(self):
+            from http.cookies import SimpleCookie, CookieError
+            try:
+                c = SimpleCookie(self.headers.get("Cookie", ""))
+            except CookieError:
+                return None
+            return c[SESSION_COOKIE].value if SESSION_COOKIE in c else None
+
+        def _authed(self):
+            """No password set, or a valid session cookie. Else answers (to /login, or 401) and returns False."""
+            if login is None or session_ok(login, self._cookie()):
+                return True
+            if self.command == "GET" and self.path.split("?")[0] in ("/", "/index.html"):
+                self._redirect("login")
+            else:
+                self._json(401, {"error": "log in first", "login": True})
+            return False
+
+        def _redirect(self, to, cookie=None):
+            self.send_response(303)
+            self.send_header("Location", to)
+            if cookie is not None:
+                self.send_header("Set-Cookie", cookie)
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def _login_page(self, code=200, message=""):
+            body = LOGIN_PAGE.replace("%MESSAGE%", f"<p role=\"alert\">{message}</p>" if message else "")
+            self._send(code, body.encode(), "text/html; charset=utf-8")
+
+        def _log_in(self):
+            """POST /login: a form with the password. Right: the session cookie and back to the page."""
+            import time
+            from urllib.parse import parse_qs
+            if login is None:
+                return self._redirect("./")
+            try:
+                length = int(self.headers.get("Content-Length", ""))
+                if not 0 <= length <= 4096:
+                    raise ValueError
+                form = parse_qs(self.rfile.read(length).decode("utf-8", "replace"))
+            except (ValueError, OSError):
+                return self._login_page(400, "Something went wrong: try again.")
+            if not check_password(login, form.get("password", [""])[0]):
+                time.sleep(1)                              # slows down guessing (outside the lock: others go on)
+                return self._login_page(401, "Wrong password.")
+            self._redirect("./", f"{SESSION_COOKIE}={new_session(login)}; Max-Age={LOGIN_DAYS * 86400}; "
+                                 "HttpOnly; SameSite=Strict" + self._secure())
+
+        def _secure(self):
+            """Behind an https proxy (X-Forwarded-Proto: https), the cookie is sent over https only."""
+            return "; Secure" if self.headers.get("X-Forwarded-Proto", "").lower() == "https" else ""
+
         def _trusted(self):
             """Only this page may use the API: blocks other sites (Origin) and DNS rebinding (Host).
             Not checked when `--host` opens the server to the network: any address may then reach it."""
@@ -3807,7 +3861,7 @@ def make_server(port, notes_path=None, portfolio=None, host="127.0.0.1", hub=Fal
                 return self._sync_post()
             if self.path not in ("/api/parse", "/api/edit", "/api/file", "/api/portfolio", "/api/archive", "/api/clashes", "/api/settings"):
                 return self._send(404, b"not found", "text/plain")
-            if not self._trusted():
+            if not self._authed() or not self._trusted():
                 return
             if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
                 return self._json(415, {"error": "send JSON"})
@@ -4170,6 +4224,23 @@ def main(argv):
             TODAY_PINNED = True
         except ValueError:
             sys.exit(f"planner.py: bad --today value {today!r} (use Oct12 or 2026-10-12)")
+    if "--set-password" in args:
+        import getpass
+        if len(args) != 1:
+            sys.exit("planner.py: use --set-password on its own")
+        try:
+            pw = getpass.getpass("New password for the page: ")
+            if pw != getpass.getpass("Again: "):
+                sys.exit("planner.py: the passwords don't match; nothing changed")
+            set_password(LOGIN_FILE, pw)
+        except (EOFError, KeyboardInterrupt):
+            sys.exit("\nplanner.py: nothing changed")
+        except ValueError as e:
+            sys.exit(f"planner.py: {e}; nothing changed")
+        except OSError as e:
+            sys.exit(f"planner.py: can't write {LOGIN_FILE}: {e}")
+        print(f"Password set (in {LOGIN_FILE}). Restart the server to use it; everyone must log in again.")
+        return
     if "--import" in args:
         split = "--split" in args
         if split:

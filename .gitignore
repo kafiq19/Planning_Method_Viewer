@@ -224,3 +224,7 @@ Projects/*
 !Projects/Example/
 .DS_Store
 .DS_Store
+
+# the page password (python planner.py --set-password): a salted hash and the session secret
+.kafeen-login
+.kafeen-login.tmp
