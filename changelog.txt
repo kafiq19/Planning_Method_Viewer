@@ -5,6 +5,22 @@ Newest first. Versions are MAJOR.MINOR.PATCH. Each entry lists what changed
 for people using the tool, then notes for anyone working on the code.
 
 
+2.0.17  2026-12-07  No password by default; --login turns it on
+-------------------------------------------------
+- Changed: python planner.py --serve has no password again, even if one
+  is set. Add --login to ask for it (set it first with --set-password).
+  --host still needs a password, so it now needs --login. Behind nginx,
+  run --serve --login.
+- Fixed: an unknown option after --serve (a typo, or --no-login) now
+  stops with an error instead of being taken as a notes file's name.
+- README rewritten as short bullet points, with new notes on the 403
+  "no projects" error, using the page over an SSH tunnel, and moving to
+  a new machine.
+- Code: serve(use_login=False) by default; it loads .kafeen-login only
+  with use_login (CLI --login) and exits if no password is set; a
+  non-loopback host without it exits. Tests for each case.
+
+
 2.0.16  2026-12-05  Works behind nginx at a sub-path
 -------------------------------------------------
 - Fixed: behind a reverse proxy at a sub-path (nginx serving

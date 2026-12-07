@@ -1471,11 +1471,42 @@ class TestLogin(Base):
             plain.shutdown()
             plain.server_close()
 
-    def test_a_network_server_needs_a_password(self):
+    def run_serve(self, **kw):
+        """serve() without blocking: returns the `login` it gave make_server and what it printed."""
+        made = {}
+        real = planner.make_server
+
+        def spy(*a, **k):
+            made["server"] = real(*a, **k)
+            made["server"].serve_forever = lambda: None                        # don't block the test
+            return made["server"]
+        with unittest.mock.patch.object(planner, "LOGIN_FILE", self.file), \
+                unittest.mock.patch.object(planner, "make_server", side_effect=spy) as ms, \
+                unittest.mock.patch.object(planner, "has_screen", return_value=False), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            planner.serve(0, self.notes, **kw)
+        made["server"].server_close()
+        return ms.call_args.kwargs["login"], out.getvalue()
+
+    def test_no_password_unless_login_is_asked_for(self):
+        login, out = self.run_serve()                                          # a password is set, but not used
+        self.assertIsNone(login)
+        self.assertIn("Login: off", out)
+        login, out = self.run_serve(use_login=True)
+        self.assertEqual(login, self.login)
+        self.assertIn("Login: on", out)
+
+    def test_login_needs_a_password_set(self):
         with unittest.mock.patch.object(planner, "LOGIN_FILE", os.path.join(self.dir.name, "none")), \
                 self.assertRaises(SystemExit) as e:
-            planner.serve(0, self.notes, host="0.0.0.0")
+            planner.serve(0, self.notes, use_login=True)
         self.assertIn("--set-password", str(e.exception))
+
+    def test_a_network_server_needs_login(self):
+        with unittest.mock.patch.object(planner, "LOGIN_FILE", self.file), \
+                self.assertRaises(SystemExit) as e:
+            planner.serve(0, self.notes, host="0.0.0.0")
+        self.assertIn("--login", str(e.exception))
 
     def test_set_password_from_the_command_line(self):
         target = os.path.join(self.dir.name, "cli-login")
@@ -1617,11 +1648,16 @@ class TestCLI(unittest.TestCase):
                 unittest.mock.patch.object(planner, "PROJECTS", os.path.join(d, "Projects")), \
                 unittest.mock.patch.object(planner, "serve") as serve:
             planner.main(["planner.py", "--serve", "--port", "9001"])          # made if it's missing
-            serve.assert_called_once_with(9001, portfolio=planner.PROJECTS, host="127.0.0.1")
+            serve.assert_called_once_with(9001, portfolio=planner.PROJECTS, host="127.0.0.1", use_login=False)
             self.assertTrue(os.path.isdir(planner.PROJECTS))
             serve.reset_mock()
-            planner.main(["planner.py", "--serve", "--port", "9001", "--host", "0.0.0.0"])
-            serve.assert_called_once_with(9001, portfolio=planner.PROJECTS, host="0.0.0.0")
+            planner.main(["planner.py", "--serve", "--port", "9001", "--host", "0.0.0.0", "--login"])
+            serve.assert_called_once_with(9001, portfolio=planner.PROJECTS, host="0.0.0.0", use_login=True)
+            serve.reset_mock()
+            with self.assertRaises(SystemExit) as e:                           # an unknown option isn't a file name
+                planner.main(["planner.py", "--serve", "--no-login"])
+            self.assertIn("unknown option --no-login", str(e.exception))
+            serve.assert_not_called()
 
     def test_import_defaults_to_the_projects_folder(self):
         with tempfile.TemporaryDirectory() as d, \

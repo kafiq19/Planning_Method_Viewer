@@ -19,11 +19,13 @@ USAGE
   --serve [--port 8765] [--host ADDR]  open the web page on the Projects folder next to planner.py (made if it's
                                        missing): one sub-folder per project (backlog.kf, quicknote.kf, habits.kf,
                                        notes/, archive/YYYY.kf). --host 0.0.0.0 serves the whole network (it
-                                       needs a password: --set-password). Click the logo for the projects: All projects
+                                       needs --login). Click the logo for the projects: All projects
                                        (every backlog together) and each project's pages
   --serve notes.txt [--port 8765] [--host ADDR]  the web page on that one file instead; Save writes back to it
-  --set-password                       ask for a password for the page: once set, the page asks for it
-                                       (kept hashed in .kafeen-login next to planner.py; delete that file to remove it)
+  --serve --login                      ask for the password (set it first with --set-password); without
+                                       --login the page has no password, even if one is set
+  --set-password                       set the password for --serve --login
+                                       (kept hashed in .kafeen-login next to planner.py)
                                        The page: tabs Projects / Timeline / People / Upcoming / Week;
                                        click a task's box, title or Who / Effort / Date / + cells
                                        to edit it (Tab moves between them), + Add task (with Who / Effort /
@@ -2561,18 +2563,25 @@ def has_screen():
     return True
 
 
-def serve(port, notes_path=None, portfolio=None, host="127.0.0.1"):
+def serve(port, notes_path=None, portfolio=None, host="127.0.0.1", use_login=False):
+    """No password unless `use_login` (--login, 2.0.17): then the one in .kafeen-login is required. A server on the
+    network (`--host`) must use it."""
     import threading
     import webbrowser
 
     local = host == "127.0.0.1"
-    try:
-        login = load_login(LOGIN_FILE)
-    except ValueError as e:
-        sys.exit(f"planner.py: {e}")
-    if login is None and not local:
-        sys.exit("planner.py: --host opens the page to the network, so it needs a password first.\n"
-                 "  Set one with:  python planner.py --set-password")
+    if not use_login and not local:
+        sys.exit("planner.py: --host opens the page to the network, so it needs a password.\n"
+                 "  Add --login (set the password first with:  python planner.py --set-password)")
+    login = None
+    if use_login:
+        try:
+            login = load_login(LOGIN_FILE)
+        except ValueError as e:
+            sys.exit(f"planner.py: {e}")
+        if login is None:
+            sys.exit("planner.py: --login needs a password first.\n"
+                     "  Set one with:  python planner.py --set-password")
     server = make_server(port, notes_path, portfolio=portfolio, host=host, login=login)
     url = f"http://localhost:{port}"
     print(f"Planner running at {url if local else f'http://{host}:{port}  (anyone on the network with the password can use it)'}  (Ctrl-C to stop)")
@@ -2580,7 +2589,7 @@ def serve(port, notes_path=None, portfolio=None, host="127.0.0.1"):
         print(f"Projects in {portfolio}")
     if notes_path:
         print(f"Editing {notes_path}" + ("" if os.path.exists(notes_path) else " (new file, created on first Save)"))
-    print("Login: on (password set with --set-password)" if login else "Login: off (set a password with --set-password)")
+    print("Login: on" if login else "Login: off (add --login to ask for the password)")
     if local and has_screen():                         # a server on the network, or with no screen, is headless
         threading.Timer(0.5, lambda: webbrowser.open(url)).start()
     elif local:
@@ -2631,7 +2640,8 @@ def main(argv):
             sys.exit(f"planner.py: {e}; nothing changed")
         except OSError as e:
             sys.exit(f"planner.py: can't write {LOGIN_FILE}: {e}")
-        print(f"Password set (in {LOGIN_FILE}). Restart the server to use it; everyone must log in again.")
+        print(f"Password set (in {LOGIN_FILE}). Start the server with  --serve --login  to use it;"
+              " everyone must log in again.")
         return
     if "--import" in args:
         split = "--split" in args
@@ -2656,8 +2666,14 @@ def main(argv):
         args.remove("--serve")
         port = take_option(args, "--port") or "8765"
         host = take_option(args, "--host") or "127.0.0.1"
+        use_login = "--login" in args
+        if use_login:
+            args.remove("--login")
         if not port.isdigit() or not 0 < int(port) < 65536:
             sys.exit(f"planner.py: bad --port value {port!r}")
+        unknown = [a for a in args if a.startswith("--")]
+        if unknown:                                            # not a file name (an old --no-login, a typo)
+            sys.exit(f"planner.py: unknown option {unknown[0]} for --serve (it takes --port, --host, --login)")
         if len(args) > 1 or any(a.lower() in VIEWS for a in args):
             sys.exit("planner.py: --serve takes at most one notes file (and no view names)")
         if not args:                                           # the Projects folder next to planner.py
@@ -2665,7 +2681,7 @@ def main(argv):
                 os.makedirs(PROJECTS, exist_ok=True)
             except OSError as e:
                 sys.exit(f"planner.py: can't make the folder {PROJECTS!r}: {e.strerror or e}")
-            return serve(int(port), portfolio=PROJECTS, host=host)
+            return serve(int(port), portfolio=PROJECTS, host=host, use_login=use_login)
         notes = os.path.realpath(args[0])                      # follow a symlink to the real file
         if os.path.isdir(notes):
             sys.exit(f"planner.py: --serve takes no folder: your projects live in {PROJECTS}")
@@ -2675,7 +2691,7 @@ def main(argv):
             read_notes(notes)
         except (OSError, UnicodeDecodeError) as e:
             sys.exit(f"planner.py: can't read {args[0]!r}: {e}")
-        return serve(int(port), notes, host=host)
+        return serve(int(port), notes, host=host, use_login=use_login)
     for a in args:
         if a.lower() in VIEWS:
             chosen.append(a.lower())
