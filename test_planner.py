@@ -3,6 +3,7 @@ Tests for planner.py. Standard library only:  python -m unittest -v
 
 Every test pins TODAY (default Oct 12 2026) because dates are written without years.
 """
+import base64
 import contextlib
 import io
 import json
@@ -11,14 +12,16 @@ import stat
 import subprocess
 import tempfile
 import sys
+import shutil
 import socket
 import threading
+import time
 import unittest
 import unittest.mock
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import date
+from datetime import date, datetime, timedelta
 
 import planner
 
@@ -108,7 +111,7 @@ class TestParse(Base):
         lines = read_example().splitlines()
         for p in planner.parse(read_example()):
             for t in p.all_tasks():
-                self.assertRegex(lines[t.line - 1].strip(), r"^(\(!\))?[!~]?-(?!-)")
+                self.assertRegex(lines[t.line - 1].strip(), r"^(\(!\))?[!~/]?-(?!-)")
                 self.assertIn(t.title.split()[0], lines[t.line - 1])
 
     def test_parse_does_not_modify_input(self):
@@ -372,7 +375,7 @@ class TestExample(Base):
     def test_counts(self):
         counts = {p.name: (sum(t.status == "done" for t in p.all_tasks()), len(list(p.all_tasks())))
                   for p in self.ps}
-        self.assertEqual(counts, {"HDC": (2, 11), "MDM": (1, 6), "OPS": (0, 6)})
+        self.assertEqual(counts, {"HDC": (2, 11), "MDM": (1, 6), "OPS": (0, 8)})
 
     def test_effort_totals(self):
         self.assertEqual({p.name: planner.effort_points(p.all_tasks()) for p in self.ps},
@@ -382,10 +385,10 @@ class TestExample(Base):
         projects = "\n".join(planner.view_projects(self.ps))
         self.assertIn("@HDC   2/11 done   10 of 12 pts left", projects)
         self.assertIn("[ ] finish proposal (KA) [L]   Oct 24", projects)
-        self.assertIn("\n@OPS   0/6 done   8 of 8 pts left", projects)
+        self.assertIn("\n@OPS   0/8 done   8 of 8 pts left", projects)
         people = "\n".join(planner.view_people(self.ps))
         self.assertIn("KA   5 task(s), 13 pts", people)
-        self.assertIn("RT   2 task(s), 9 pts", people)
+        self.assertIn("RT   3 task(s), 9 pts", people)
         self.assertIn("[~] @HDC  complete powerpoint [M]   Oct 20-23", people)
 
     def test_people(self):
@@ -423,7 +426,7 @@ class TestExample(Base):
         self.assertEqual([c["head"] for c in d["timeline"]["columns"]],
                          ["O 26", "N", "D", "J 27", "F", "M", "A", "M", "J", "J", "A", "S"])
         self.assertIsNone(d["period"])
-        self.assertEqual([t["title"] for t in d["timeline"]["unscheduled"]], ["meet w. clients", "interviews", "update handbook"])
+        self.assertEqual([t["title"] for t in d["timeline"]["unscheduled"]], ["meet w. clients", "interviews", "update handbook", "order new furniture", "get quotes"])
         gather = next(r for r in d["timeline"]["rows"] if r["title"] == "gather requirements")   # done tasks are sent; the page hides them on request
         self.assertEqual(gather["status"], "done")
         self.assertNotIn("gather requirements", "\n".join(planner.view_timeline(self.ps)))
@@ -481,6 +484,31 @@ class TestPeriods(Base):
         self.assertEqual([h for h, _, _ in cols], ["1-4", "5-11", "12-18", "19-25", "26-31"])
         self.assertEqual((cols[0][1], cols[-1][2]), (date(2026, 10, 1), date(2026, 10, 31)))
         self.assertEqual([h for h, _, _ in planner.period_columns("month", 2027, 2)][-1], "22-28")
+
+    def test_raw_line(self):                                  # 2.0.24: a task's line as written, for copying a Planner column
+        d = planner.to_data(planner.parse("@P\n\t(!)~- a (KA) (s) Oct14 >Oct13   \r\n- b\n"))
+        ts = d["projects"][0]["projects"][0]["tasks"]
+        self.assertEqual([t["raw"] for t in ts], ["(!)~- a (KA) (s) Oct14 >Oct13", "- b"])
+
+    def test_week_period(self):                               # 2.0.22: By week, seven day columns
+        self.assertEqual(planner.period_from({"kind": "week"}), ("week", 2026, 42))
+        self.assertEqual(planner.period_range("week", 2026, 42), (date(2026, 10, 12), date(2026, 10, 18)))
+        self.assertEqual(planner.period_step("week", 2026, 53, 1), ("week", 2027, 1))
+        self.assertEqual(planner.period_step("week", 2027, 1, -1), ("week", 2026, 53))
+        self.assertEqual(planner.period_label("week", 2026, 42), "Week 42: Oct 12-18 2026")
+        self.assertEqual(planner.period_label("week", 2026, 44, short=True), "Oct 26 - Nov 1 2026")
+        self.assertEqual([c[0] for c in planner.period_columns("week", 2026, 42)][:2], ["Mon 12", "Tue 13"])
+        for bad in [{"kind": "week", "year": 2026, "index": 54}, {"kind": "week", "year": 2026, "index": "1"}]:
+            with self.assertRaises(ValueError):
+                planner.period_from(bad)
+        d = planner.to_data(planner.parse("@P\n- a Oct14\n- b Nov20\n- c >Oct15\n- d Dec01 >Oct13\n- e\n"), ("week", 2026, 42))
+        rows = {t["title"]: (t["bar"], t["planned"]) for t in d["timeline"]["rows"]}
+        F, T = False, True
+        self.assertEqual(rows, {"a": ([F, F, T, F, F, F, F], [F] * 7), "c": ([F] * 7, [F, F, F, T, F, F, F]),
+                                "d": ([F] * 7, [F, T, F, F, F, F, F])})            # b is outside; d is in by its plan
+        d = planner.to_data(planner.parse("@P\n- c >Oct15\n- e\n"))
+        self.assertEqual([t["title"] for t in d["timeline"]["rows"]], ["c"])          # planned, no date: a row of plan marks
+        self.assertEqual([t["title"] for t in d["timeline"]["unscheduled"]], ["e"])
 
     def test_fall_2026(self):
         d = self.data("season", 2026, 2)
@@ -552,7 +580,7 @@ class TestSetStatus(Base):
         t = self.find(planner.parse(text), "send to board")
         new = planner.set_status(text, t.line, "done", t.title)
         self.assertEqual(self.changed_lines(text, new),
-                         [(t.line, "\t(!)- send to board (s) Oct24 >Oct14 *Oct23\n", "\t(!)!- send to board (s) Oct24 >Oct14 *Oct23\n")])
+                         [(t.line, "\t(!)- send to board (s) Oct24 >Oct14 >Oct16 *Oct23\n", "\t(!)!- send to board (s) Oct24 >Oct14 >Oct16 *Oct23\n")])
 
     def test_all_transitions(self):
         for old, new, want in [("- a", "doing", "~- a"), ("~- a", "done", "!- a"), ("!- a", "open", "- a"),
@@ -700,7 +728,7 @@ class TestAddAssignees(EditBase):
         text = read_example()
         t = self.find(planner.parse(text), "send to board")
         out = planner.add_assignees(text, t.line, "RT", t.title)
-        self.assert_one_line_changed(text, out, t.line, "\t(!)- send to board (RT) (s) Oct24 >Oct14 *Oct23\n")
+        self.assert_one_line_changed(text, out, t.line, "\t(!)- send to board (RT) (s) Oct24 >Oct14 >Oct16 *Oct23\n")
 
     def test_new_group_before_reminder_or_at_end(self):
         self.assertEqual(planner.add_assignees("- a *daily\n", 1, "KA"), "- a (KA) *daily\n")
@@ -762,9 +790,12 @@ class TestPlanToken(Base):
         t = self.task("call RT >Oct13")
         self.assertEqual((t.title, t.plan, t.end), ("call RT", planner.date(2026, 10, 13), None))
 
-    def test_first_valid_only_and_bad_ones_stay_in_title(self):
-        t = self.task("a >Oct13 >Oct14")
-        self.assertEqual((t.plan, t.title, t.end), (planner.date(2026, 10, 13), "a >Oct14", None))   # never read as a date
+    def test_every_valid_one_and_bad_ones_stay_in_title(self):
+        t = self.task("a >Oct14 >Oct13 b")
+        self.assertEqual((t.plan, t.title, t.end), (planner.date(2026, 10, 13), "a b", None))   # plan: the earliest
+        self.assertEqual([p[1] for p in t.plans], ["Oct14", "Oct13"])                           # as written
+        t = self.task("a >wk45 >Oct14 >Oct14 >Feb30")                  # mixed levels, a duplicate, a bad one
+        self.assertEqual(([p[0] for p in t.plans], t.title), (["week", "day", "day"], "a >Feb30"))
         t = self.task("a >Feb30 b")
         self.assertEqual((t.plan, t.title), (None, "a >Feb30 b"))
         t = self.task("x->Oct13 y>Oct13")                       # needs a space (or the start) before >
@@ -780,10 +811,66 @@ class TestSetPlan(EditBase):
         text = "@P\r\n\t- a (KA) Oct24 *Oct13  \r\n- b\n"
         out = planner.set_plan(text, 2, "Oct14", "a")
         self.assert_one_line_changed(text, out, 2, "\t- a (KA) Oct24 >Oct14 *Oct13  \r\n")
-        out2 = planner.set_plan(out, 2, ">Oct16", "a")
+        out2 = planner.set_plan(out, 2, {"from": ">Oct14", "to": "Oct16"}, "a")
         self.assert_one_line_changed(out, out2, 2, "\t- a (KA) Oct24 >Oct16 *Oct13  \r\n")
         self.assertEqual(planner.set_plan(out2, 2, "", "a"), text)
         self.assertEqual(planner.set_plan(text, 3, "Oct17", "b"), "@P\r\n\t- a (KA) Oct24 *Oct13  \r\n- b >Oct17\n")
+
+    def test_several(self):
+        text = "@P\r\n\t- a (KA) Oct24 >Oct14 ^wk42 *Oct13  \r\n"
+        out = planner.set_plan(text, 2, "+Oct16", "a")                  # also: right after the last plan
+        self.assert_one_line_changed(text, out, 2, "\t- a (KA) Oct24 >Oct14 >Oct16 ^wk42 *Oct13  \r\n")
+        self.assertEqual(planner.set_plan(out, 2, "+Oct16", "a"), out)  # already
+        self.assertEqual(planner.set_plan(out, 2, "Oct16", "a"), out)   # already, and nothing past to drop
+        self.assertEqual(planner.set_plan(out, 2, "-Oct14", "a"), "@P\r\n\t- a (KA) Oct24 >Oct16 ^wk42 *Oct13  \r\n")
+        self.assertEqual(planner.set_plan(out, 2, "-Oct16", "a"), text)
+        self.assertEqual(planner.set_plan(out, 2, {"from": "Oct14", "to": "Oct15"}, "a"),
+                         "@P\r\n\t- a (KA) Oct24 >Oct15 >Oct16 ^wk42 *Oct13  \r\n")   # moved in place
+        self.assertEqual(planner.set_plan(out, 2, {"from": "Oct14", "to": "Oct16"}, "a"),
+                         "@P\r\n\t- a (KA) Oct24 >Oct16 ^wk42 *Oct13  \r\n")          # already there: just goes
+        self.assertEqual(planner.set_plan(out, 2, "", "a"), "@P\r\n\t- a (KA) Oct24 ^wk42 *Oct13  \r\n")
+        self.assertEqual(planner.set_plan("- a >Oct4\n", 1, "-Oct04"), "- a\n")             # by meaning
+        self.assertEqual(planner.set_plan("- a >Oct14 >Oct14\n", 1, "-Oct14"), "- a\n")      # both copies
+
+    def test_plain_drops_past_plans(self):                     # TODAY is Oct 12
+        text = "- a >Oct05 >wk40 >Oct20 >Nov\n"
+        self.assertEqual(planner.set_plan(text, 1, "Oct14"), "- a >Oct20 >Nov >Oct14\n")
+        self.assertEqual(planner.set_plan(text, 1, "+Oct14"), "- a >Oct05 >wk40 >Oct20 >Nov >Oct14\n")
+        self.assertEqual(planner.set_plan(text, 1, "Oct20"), "- a >Oct20 >Nov\n")          # had it: past ones go
+        self.assertEqual(planner.set_plan("- a >Oct05 ^wk42\n", 1, "Oct14"), "- a >Oct14 ^wk42\n")
+        self.assertEqual(planner.set_plan("- a >Oct05\n", 1, "Oct05"), "- a >Oct05\n")   # the one asked for stays
+
+    def test_several_at_once(self):                           # the Planner's list: one edit, one Undo
+        text = "- a >wk41 >wk42 >Nov ^wk42\r\n"                  # TODAY is Oct 12 (wk42); wk41 is past
+        self.assertEqual(planner.set_plan(text, 1, {"add": ["wk43", "wk45"], "remove": ["wk42"]}),
+                         "- a >wk41 >Nov >wk43 >wk45 ^wk42\r\n")
+        self.assertEqual(planner.set_plan(text, 1, {"add": ["wk43", ">wk43", "wk42"], "past": True}),
+                         "- a >wk42 >Nov >wk43 ^wk42\r\n")
+        self.assertEqual(planner.set_plan("- a\n", 1, {"add": ["Oct13", "Oct15"]}), "- a >Oct13 >Oct15\n")
+        self.assertEqual(planner.set_plan(text, 1, {"add": ["wk42"]}), text)              # nothing to do
+        self.assertEqual(planner.set_plan(text, 1, {"remove": ["wk41", "wk42", "Nov"]}), "- a ^wk42\r\n")
+        for bad in [{"remove": ["wk45"]}, {"add": ["wk45"], "remove": ["wk45"]}, {"add": "wk45"}, {"add": ["Q1"]},
+                    {"add": [3]}]:
+            with self.subTest(bad=bad), self.assertRaises(planner.EditError):
+                planner.set_plan(text, 1, bad)
+
+    def test_add_planned(self):                               # the Planner's column + Add task
+        out = planner.add_with_fields("task", "@P\n- a\n", 1, {"title": "b", "who": "KA", "plan": "Oct14"}, "P")
+        self.assertEqual(out, "@P\n- a\n- b (KA) >Oct14\n")
+        with self.assertRaises(planner.EditError):
+            planner.add_with_fields("task", "@P\n- a\n", 1, {"title": "b", "plan": "Oct32"}, "P")
+
+    def test_several_refused(self):
+        for value in ["-Oct15", {"from": "Oct15", "to": "Oct16"}, {"from": "Oct14", "to": "Q1"}, {"to": "Oct16"},
+                      "+Oct32", "-", "+"]:
+            with self.subTest(value=value), self.assertRaises(planner.EditError):
+                planner.set_plan("- a >Oct14\n", 1, value)
+
+    def test_other_edits_on_several_plans(self):
+        text = "- a >Oct14 >Oct16 ^wk42\n"
+        self.assertEqual(planner.set_date(text, 1, "Oct24"), "- a Oct24 >Oct14 >Oct16 ^wk42\n")
+        self.assertEqual(planner.set_priority(text, 1, "Nov"), "- a >Oct14 >Oct16 ^wk42 ^Nov\n")
+        self.assertEqual(planner.set_effort(text, 1, "m"), "- a (m) >Oct14 >Oct16 ^wk42\n")
 
     def test_other_edits_keep_the_order(self):                # initials, effort, date, plan, reminder
         text = "- a >Oct14 *Oct13\n"
@@ -811,13 +898,31 @@ class TestPlanner(Base):
 
     def groups(self, ps, period):
         cols, planned, backlog, prios = planner.planner_groups(ps, period)
-        return {c[0]: [t.title for _, t in c[5]] for c in cols if c[5]}, planned, backlog, prios
+        return {c[0]: [t.title for _, t, _ in c[5]] for c in cols if c[5]}, planned, backlog, prios
+
+    def test_due_cards(self):                                 # 2.0.21: a task's own date puts it on the calendar
+        text = "@P\n- one Oct14\n- range Oct15--17\n- planned Oct14 >Oct14\n- both Oct16 >Oct13\n- loose ~wk43\n!- done Oct13\n- free\n"
+        ps = planner.parse(text)
+        cols, planned, backlog, _ = planner.planner_groups(ps, ("week", 2026, 42))
+        self.assertEqual({c[0]: [(t.title, via) for _, t, via in c[5]] for c in cols if c[5]},
+                         {"Tue 13": [("both", "Oct13"), ("done", None)], "Wed 14": [("planned", "Oct14"), ("one", None)],
+                          "Thu 15": [("range", None)], "Fri 16": [("range", None), ("both", None)], "Sat/Sun 17-18": [("range", None)]})
+        self.assertEqual([t.title for _, ts in planned for t in ts], ["both", "done", "one", "planned", "range"])
+        self.assertEqual([t.title for _, items in backlog for _, t in items], ["loose", "free"])   # ~wk43 fits no day
+        cols = planner.planner_groups(ps, ("month", 2026, 10))[0]                    # a loose date in the week it names
+        self.assertEqual([t.title for c in cols if c[0].startswith("Oct 19") for _, t, _ in c[5]], ["loose"])
+        d = planner.to_data(ps)
+        wed = next(c for c in d["planner"]["columns"] if c["token"] == "Oct14")
+        self.assertEqual([(t["title"], t["via"], t["due"]) for t in wed["tasks"]], [("planned", "Oct14", False), ("one", None, True)])
+        out = "\n".join(planner.view_week(ps))
+        self.assertIn("one  (due Oct 14)", out)
+        self.assertIn("due Oct 15-17 range", out)
 
     def test_week_columns_planned_and_backlog(self):
         cols, planned, backlog, _ = planner.planner_groups(self.ps, ("week", 2026, 42))
         self.assertEqual([c[0] for c in cols], ["Mon 12", "Tue 13", "Wed 14", "Thu 15", "Fri 16", "Sat/Sun 17-18"])
         self.assertEqual([c[3] for c in cols], ["Oct12", "Oct13", "Oct14", "Oct15", "Oct16", "Oct17"])
-        self.assertEqual(self.groups(self.ps, ("week", 2026, 42))[0], {"Mon 12": ["gather requirements"], "Wed 14": ["send to board"]})
+        self.assertEqual(self.groups(self.ps, ("week", 2026, 42))[0], {"Mon 12": ["gather requirements"], "Wed 14": ["send to board"], "Fri 16": ["send to board"]})
         self.assertEqual([(p.name, [t.title for t in ts]) for p, ts in planned], [("HDC", ["gather requirements", "send to board"])])
         self.assertEqual(planner.effort_points(planned[0][1])[1], 4)      # (s) + (s), done ones count
         hdc = dict((p.name, items) for p, items in backlog)["HDC"]
@@ -829,7 +934,7 @@ class TestPlanner(Base):
     def test_weekend_and_other_weeks(self):
         ps = planner.parse("@P\n- sat >Oct17\n- sun >Oct18\n- next >Oct19\n")
         cols, _, backlog, _ = planner.planner_groups(ps, ("week", 2026, 42))
-        self.assertEqual([t.title for _, t in cols[5][5]], ["sat", "sun"])
+        self.assertEqual([t.title for _, t, _ in cols[5][5]], ["sat", "sun"])
         self.assertEqual([t.title for _, t in backlog[0][1]], ["next"])   # planned for another week: still in the backlog
         self.assertEqual(self.groups(ps, ("week", 2026, 43))[0], {"Mon 19": ["next"]})
 
@@ -845,6 +950,27 @@ class TestPlanner(Base):
         self.assertEqual(self.groups(ps, ("year", 2026, 0))[0], {"Fall Sep-Dec": ["day", "week", "month", "season", "edge"]})
         cols, *_ = planner.planner_groups(ps, ("year", 2026, 0))
         self.assertEqual([c[4] for c in cols], [False, True, True])      # Winter 2026 is past: >T1 means Winter 2027
+
+    def test_several_plans(self):
+        ps = planner.parse("@P\n- a (m) >Oct16 >Oct14 >Oct14 >wk42\n- b (s) >Oct05 >Oct20\n- c >Nov >Nov03\n")
+        cols, planned, backlog, _ = planner.planner_groups(ps, ("week", 2026, 42))
+        self.assertEqual({c[0]: [(t.title, via) for _, t, via in c[5]] for c in cols if c[5]},
+                         {"Wed 14": [("a", "Oct14")], "Fri 16": [("a", "Oct16")]})   # once per column; >wk42: no column
+        self.assertEqual([t.title for _, ts in planned for t in ts], ["a"])               # once
+        self.assertEqual(planner.effort_points(planned[0][1]), (3, 3))                   # its points once
+        self.assertEqual([t.title for _, items in backlog for _, t in items], ["b", "c"])
+        self.assertEqual(self.groups(ps, ("week", 2026, 43))[0], {"Tue 20": ["b"]})
+        self.assertEqual(self.groups(ps, ("month", 2026, 11))[0], {"Nov 2-8": ["c"]})     # >Nov03 places it
+        _, planned, _, _ = planner.planner_groups(ps, ("month", 2026, 11))
+        self.assertEqual([t.title for _, ts in planned for t in ts], ["c"])
+        t = ps[0].tasks[0]
+        self.assertEqual(planner.plan_labels(t), "Oct 12-18, Oct 14, Oct 16")
+        d = planner.to_data(ps)["planner"]
+        self.assertEqual([(x["title"], x["via"]) for c in d["columns"] for x in c["tasks"]], [("a", "Oct14"), ("a", "Oct16")])
+        self.assertEqual([x["token"] for x in d["columns"][2]["tasks"][0]["plans"]], ["Oct16", "Oct14", "Oct14", "wk42"])
+        out = "\n".join(planner.view_week(ps))
+        self.assertEqual(out.count("@P  a"), 2)
+        self.assertIn("(planned Oct 5, Oct 20)", out)
 
     def test_month_columns_are_mon_sun_weeks(self):
         cols = planner.planner_columns("month", 2026, 11)
@@ -866,12 +992,30 @@ class TestPlanner(Base):
         self.assertEqual(planner.planner_from({"kind": "season"}), ("season", 2026, 2))
         self.assertEqual(planner.planner_from({"kind": "year"}), ("year", 2026, 0))
         self.assertEqual(planner.planner_from({"kind": "week", "year": 2027, "index": 1}), ("week", 2027, 1))
-        for bad in ({"kind": "day"}, {"kind": "week", "year": 2026, "index": 60}, {"kind": "month", "year": 2026, "index": 13},
+        for bad in ({"kind": "hour"}, {"kind": "day", "year": 2026, "index": 366}, {"kind": "week", "year": 2026, "index": 60}, {"kind": "month", "year": 2026, "index": 13},
                     {"kind": "year", "year": 2026, "index": 2}, {"kind": "week", "year": "2026", "index": 3}, 5):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 planner.planner_from(bad)
         self.assertEqual(planner.planner_step("week", 2026, 53, 1), ("week", 2027, 1))
         self.assertEqual(planner.planner_step("year", 2026, 0, -1), ("year", 2025, 0))
+
+    def test_day(self):                                       # TODAY is Mon Oct 12 2026, day 285
+        self.assertEqual(planner.planner_from({"kind": "day"}), ("day", 2026, 285))
+        self.assertEqual(planner.planner_from({"kind": "day", "year": 2028, "index": 366}), ("day", 2028, 366))
+        self.assertEqual(planner.planner_step("day", 2026, 365, 1), ("day", 2027, 1))
+        self.assertEqual(planner.planner_label("day", 2026, 285), "Mon Oct 12")
+        self.assertEqual(planner.planner_label("day", 2027, 1), "Fri Jan 1 2027")
+        self.assertEqual(planner.planner_columns("day", 2026, 286), [("Tue 13", date(2026, 10, 13), date(2026, 10, 13), "Oct13")])
+        self.assertEqual(planner.planner_star("day", 2026, 286), ("wk42", True))        # a day's ☆ marks its week
+        ps = planner.parse("@P\n- a >Oct13\n- b >Oct12 >Oct13 ^wk42\n- c >wk42\n- d\n")
+        cols, planned, backlog, prios = planner.planner_groups(ps, ("day", 2026, 286))
+        self.assertEqual([[t.title for _, t, _ in c[5]] for c in cols], [["a", "b"]])
+        self.assertEqual([t.title for _, items in backlog for _, t in items], ["c", "d"])
+        self.assertEqual([t.title for _, t in prios], ["b"])
+        d = planner.to_data(ps, None, ("day", 2026, 286))["planner"]
+        self.assertEqual((d["label"], d["column_kind"], d["prev"]["label"], d["star"]["kind"], d["star"]["label"]),
+                         ("Tue Oct 13", "day", "Mon Oct 12", "week", "Oct 12-18"))
+        self.assertEqual([x["date"] for x in d["days"]], ["2026-10-13"])                  # habits tick on that day
 
     def test_week_monday(self):
         self.assertEqual(planner.week_monday(), planner.date(2026, 10, 12))
@@ -886,7 +1030,8 @@ class TestPlanner(Base):
         self.assertEqual((w["columns"][5]["start"], w["columns"][5]["end"]), ("2026-10-17", "2026-10-18"))
         t = w["columns"][2]["tasks"][0]
         self.assertEqual((t["plan_label"], t["plan_kind"], t["plan_token"], t["plan_end"]), ("Oct 14", "day", "Oct14", "2026-10-14"))
-        self.assertEqual(w["star"], {"token": "wk42", "ok": True, "kind": "week", "start": "2026-10-12", "end": "2026-10-18"})
+        self.assertEqual(w["star"], {"token": "wk42", "ok": True, "kind": "week", "start": "2026-10-12", "end": "2026-10-18",
+                                     "label": "Oct 12-18"})
         self.assertEqual([(g["name"], g["points"]) for g in w["projects"]], [("HDC", 4)])
         self.assertEqual(w["backlog"][0]["tasks"][1]["depth"], 1)
         w = planner.to_data(self.ps, None, ("season", 2026, 2))["planner"]
@@ -920,7 +1065,8 @@ class TestPlanLevels(EditBase):
 
     def test_set_plan_any_level(self):
         self.assertEqual(planner.set_plan("- a (KA) Oct24 ^wk42 *daily\n", 1, "Nov"), "- a (KA) Oct24 >Nov ^wk42 *daily\n")
-        self.assertEqual(planner.set_plan("- a >Nov\n", 1, ">wk45"), "- a >wk45\n")
+        self.assertEqual(planner.set_plan("- a >Nov\n", 1, ">wk45"), "- a >Nov >wk45\n")          # >Nov is still to come
+        self.assertEqual(planner.set_plan("- a >Nov\n", 1, {"from": "Nov", "to": "wk45"}), "- a >wk45\n")
         self.assertEqual(planner.set_plan("- a >T3\n", 1, ""), "- a\n")
         for bad in ("wk54", "Q1", "Fall"):
             with self.subTest(bad=bad), self.assertRaises(planner.EditError):
@@ -1076,6 +1222,88 @@ class TestAddTask(EditBase):
             with self.subTest(line=line), self.assertRaises(planner.EditError):
                 planner.add_task("@P\n- a\n", line, "x", title)
 
+
+
+class TestSortTasks(unittest.TestCase):                       # op "sort" (2.0.19): done, in progress, then open
+    TEXT = "Work\n@A\n\t-- about A\n\t- one Oct20\n\t\t!- sub\n\t\t-- n1\n\n\t!- two\n\t~- three\n\t!- four\n@B\n- x\n!- y"
+
+    def test_one_project(self):
+        out = planner.sort_tasks(self.TEXT, 2, "", "A")
+        self.assertEqual(out, "Work\n@A\n\t-- about A\n\t!- four\n\n\t!- two\n\t~- three\n\t- one Oct20\n\t\t!- sub\n\t\t-- n1\n"
+                              "@B\n- x\n!- y")                 # the gap stays put, B untouched, no final newline added
+        self.assertEqual(sorted(out.splitlines()), sorted(self.TEXT.splitlines()))
+
+    def test_all_and_already_sorted(self):
+        out = planner.sort_tasks(self.TEXT, 0, "all")
+        self.assertTrue(out.endswith("@B\n!- y\n- x"))
+        self.assertEqual(planner.sort_tasks(out, 0, "all"), out)          # already in order: unchanged
+        self.assertEqual(planner.sort_tasks("@P\n- a\n", 1, "", "P"), "@P\n- a\n")
+
+    def test_alphabetical_within_status(self):                # A to Z by title, ignoring case and tokens
+        text = "@P\n- pear (KA) Oct20\n!- Zebra\n- Apple >Oct14\n!- apricot\n- apple\n"
+        out = planner.sort_tasks(text, 1, "", "P")
+        self.assertEqual([t.title for t in planner.parse(out)[0].tasks], ["apricot", "Zebra", "Apple", "apple", "pear"])
+
+    def test_own_project_and_crlf(self):
+        text = "- a\r\n~- b\r\n!- c\r\n@S\r\n- d\r\n"
+        self.assertEqual(planner.sort_tasks(text, 0, ""), "!- c\r\n~- b\r\n- a\r\n@S\r\n- d\r\n")
+        self.assertEqual(planner.apply_edit(text, {"op": "sort", "line": 1, "title": "Mine", "value": ""}),
+                         "!- c\r\n~- b\r\n- a\r\n@S\r\n- d\r\n")
+
+    def test_example(self):
+        text = read_example()
+        out = planner.sort_tasks(text, 0, "all")
+        self.assertEqual(sorted(out.splitlines()), sorted(text.splitlines()))
+        for p in planner.parse(out):
+            ranks = [(planner.STATUS_ORDER[t.status], t.title.casefold()) for t in p.tasks]
+            self.assertEqual(ranks, sorted(ranks), p.name)
+
+    def test_refused(self):
+        for line, value, title in [(2, "", "B"), (99, "", None), (2, "status", "A"), (3, "", None)]:
+            with self.subTest(line=line, value=value), self.assertRaises(planner.EditError):
+                planner.sort_tasks(self.TEXT, line, value, title)
+
+
+class TestHold(unittest.TestCase):                            # on hold, /- (2.0.20)
+    TEXT = "@P\n/- wait Oct01 *daily\n\t- sub Oct02\n(!)/- star\n- go Oct03\n"
+
+    def test_parse(self):
+        tasks = {t.title: t for t in planner.parse(self.TEXT)[0].all_tasks()}
+        self.assertEqual([tasks[k].status for k in ("wait", "sub", "star", "go")], ["hold", "open", "hold", "open"])
+        self.assertEqual([tasks[k].held for k in ("wait", "sub", "star", "go")], [True, True, True, False])
+        self.assertTrue(tasks["star"].notable)
+        self.assertEqual([tasks[k].overdue() for k in ("wait", "sub", "go")], [False, False, True])
+
+    def test_set_status(self):
+        text = "@P\r\n\t(!)~- a\r\n- b\r\n"
+        out = planner.set_status(text, 2, "hold", "a")
+        self.assertEqual(out, "@P\r\n\t(!)/- a\r\n- b\r\n")
+        self.assertEqual(planner.set_status(out, 2, "open", "a"), "@P\r\n\t(!)- a\r\n- b\r\n")
+        self.assertEqual(planner.set_status(out, 2, "done", "a"), "@P\r\n\t(!)!- a\r\n- b\r\n")
+
+    def test_paused_everywhere(self):
+        ps = planner.parse(self.TEXT)
+        horizon, overdue, due, doing, reminders = planner.upcoming_groups(ps)
+        self.assertEqual([t.title for _, _, t in overdue], ["go"])
+        self.assertEqual(reminders, [])
+        a = date(2026, 10, 12)
+        self.assertEqual(planner.habit_rows(ps, a, a), [])                       # the Planner: a held habit isn't there
+        rows = planner.habit_rows(ps, a, a, every=True)                           # the Habits page: listed, never due
+        self.assertEqual([(t.title, due) for _, t, _, due, _ in rows if t.title == "wait"], [("wait", [])])
+        with self.assertRaises(planner.EditError):                                # Archive done: not finished
+            planner.take_done("@P\n/- a\n")
+        self.assertEqual(planner.sort_tasks("@P\n/- a\n- b\n!- c\n", 1, "", "P"), "@P\n!- c\n- b\n/- a\n")
+
+    def test_data_and_cli(self):
+        d = planner.to_data(planner.parse(self.TEXT))
+        t = d["projects"][0]["projects"][0]["tasks"][0]
+        self.assertEqual((t["status"], t["held"], t["children"][0]["held"]), ("hold", True, True))
+        back = {x["title"]: x["held"] for g in d["planner"]["backlog"] for x in g["tasks"]}
+        self.assertEqual(back, {"wait": True, "sub": True, "star": True, "go": False})
+        out = "\n".join(planner.view_projects(planner.parse(self.TEXT)))
+        self.assertIn("[/] wait", out)
+        self.assertIn("[/] sub", out)
+        self.assertNotIn("wait", "\n".join(planner.view_upcoming(planner.parse(self.TEXT))))
 
 class TestNotesFile(unittest.TestCase):
     def setUp(self):
@@ -1235,6 +1463,43 @@ class TestServer(Base):
         req = urllib.request.Request(self.url + "/api/file", headers={"Origin": "https://evil.example"})
         self.assertEqual(self.send(req)[0], 403)
 
+    def test_plan_move_over_the_api(self):
+        code, res = self.post("/api/edit", {"text": "- a >Oct14 >Oct16\n", "line": 1, "title": "a", "op": "plan",
+                                            "value": {"from": "Oct14", "to": "Oct15"}, "today": "Oct12"})
+        self.assertEqual((code, res["text"]), (200, "- a >Oct15 >Oct16\n"))
+        code, _ = self.post("/api/edit", {"text": "- a >Oct14\n", "line": 1, "op": "plan", "value": {"from": 1, "to": "Oct15"}})
+        self.assertEqual(code, 409)
+
+    def test_today_follows_the_clock_unless_pinned(self):
+        real = planner.date
+
+        class Clock(real):
+            now = real(2026, 11, 21)
+
+            @classmethod
+            def today(cls):
+                return cls.now
+
+        def started(pinned):                    # a server started on Nov 21, with or without --today
+            planner.TODAY, planner.TODAY_PINNED = Clock.now, pinned
+            server = planner.make_server(0, None)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            return f"http://127.0.0.1:{server.server_address[1]}"
+
+        planner.date = Clock
+        self.addCleanup(setattr, planner, "date", real)
+        self.addCleanup(setattr, planner, "TODAY_PINNED", False)
+        free, pinned = started(False), started(True)
+        Clock.now = real(2026, 11, 22)          # midnight passes while they run
+        for url, day in [(free, "2026-11-22"), (pinned, "2026-11-21")]:
+            self.url = url
+            self.assertEqual(self.post("/api/parse", {"text": "- a"})[1]["today"], day)
+            self.assertEqual(self.post("/api/parse", {"text": "- a", "today": "Oct12"})[1]["today"], "2026-10-12")
+        self.url = free
+        self.assertEqual(self.post("/api/parse", {"text": "- a"})[1]["today"], "2026-11-22")   # a pin lasts one request
+
     def test_no_notes_file(self):
         with urllib.request.urlopen(self.url + "/api/file") as r:
             self.assertEqual(json.loads(r.read()), {"name": None})
@@ -1253,6 +1518,17 @@ class TestServer(Base):
                 self.assertIn(inside, body)
                 for absolute in (b'"/api/', b'"/login', b'"/logout'):     # relative, so it works under /planner/ (2.0.16)
                     self.assertNotIn(absolute, body)
+
+    def test_page_prints_the_planner(self):
+        # 2.0.27: the Planner prints on one landscape page (built by the page, printed through @media print)
+        with urllib.request.urlopen(self.url + "/app.js") as r:
+            js = r.read()
+        for name in (b"function printPlanner", b"function printSheet", b"function fitSheet", b"printBtn"):
+            self.assertIn(name, js)
+        with urllib.request.urlopen(self.url + "/app.css") as r:
+            css = r.read()
+        self.assertIn(b"@media print", css)
+        self.assertIn(b"size: landscape", css)
 
     def test_no_portfolio(self):
         with urllib.request.urlopen(self.url + "/api/portfolio") as r:
@@ -1310,7 +1586,7 @@ class TestServer(Base):
         code, d = self.post("/api/edit", {"text": "@P\n- a Oct24\n- b Feb02\n", "line": 2, "op": "status",
                                           "value": "done", "today": "2026-10-12", "period": period})
         self.assertEqual([t["title"] for t in d["data"]["projects"][0]["projects"][0]["tasks"]], ["a"])
-        self.assertEqual(self.post("/api/parse", {"text": "", "period": {"kind": "week"}})[0], 400)
+        self.assertEqual(self.post("/api/parse", {"text": "", "period": {"kind": "day"}})[0], 400)
 
     def test_parse_and_edit_with_planner(self):
         week = {"kind": "week", "year": 2026, "index": 43}
@@ -1593,6 +1869,7 @@ class TestCLI(unittest.TestCase):
             self.assertIn(heading, out)
         self.assertIn("site visit prep   Sep 30   OVERDUE", out)
         self.assertIn("Mon 12\n    [x] @HDC  gather requirements (RT)\n    [ ] @HDC  inbox zero  (habit)", out)
+        self.assertIn("Habits\n    Oct 12    @HDC  inbox zero   (Weekdays)\n", out)                 # 2.0.25: Upcoming too
         with tempfile.TemporaryDirectory() as d:
             for rel, text in (("A/backlog.kf", "- own\n@Stream\n- b\n"), ("A/habits.kf", "- walk *weekly Sat, Sun\n")):
                 os.makedirs(os.path.join(d, os.path.dirname(rel)), exist_ok=True)
@@ -1617,11 +1894,14 @@ class TestCLI(unittest.TestCase):
                 unittest.mock.patch.object(planner, "PROJECTS", os.path.join(d, "Projects")), \
                 unittest.mock.patch.object(planner, "serve") as serve:
             planner.main(["planner.py", "--serve", "--port", "9001"])          # made if it's missing
-            serve.assert_called_once_with(9001, portfolio=planner.PROJECTS, host="127.0.0.1")
+            serve.assert_called_once_with(9001, portfolio=planner.PROJECTS, host="127.0.0.1", hub=False, browser=True)
             self.assertTrue(os.path.isdir(planner.PROJECTS))
             serve.reset_mock()
             planner.main(["planner.py", "--serve", "--port", "9001", "--host", "0.0.0.0"])
-            serve.assert_called_once_with(9001, portfolio=planner.PROJECTS, host="0.0.0.0")
+            serve.assert_called_once_with(9001, portfolio=planner.PROJECTS, host="0.0.0.0", hub=False, browser=True)
+            serve.reset_mock()
+            planner.main(["planner.py", "--serve", "--hub", "--no-browser"])              # 2.1.4: as --autostart runs it
+            serve.assert_called_once_with(8765, portfolio=planner.PROJECTS, host="127.0.0.1", hub=True, browser=False)
 
     def test_import_defaults_to_the_projects_folder(self):
         with tempfile.TemporaryDirectory() as d, \
@@ -1788,6 +2068,22 @@ class TestHabits(EditBase):
         self.assertEqual(h["stretch"]["done"], ["2026-11-02"])
         page = planner.page_data("- stretch *daily\n- no frequency yet\n!- retired *daily\n", "HDC", None, ("week", 2026, 45), habits=True)
         self.assertEqual([(x["title"], x["every"]) for x in page["planner"]["habits"]], [("stretch", ["daily"]), ("no frequency yet", [])])
+
+    def test_habit_counts_and_effort(self):                            # 2.0.25: done of due, and effort per day
+        d, D = planner.date, lambda n: planner.date(2026, 11, n)
+        self.assertEqual(planner.habit_count([D(2), D(4), D(6)], [D(2), D(6)]), (2, 3))
+        self.assertEqual(planner.habit_count([D(2), D(4)], [D(2), D(3)]), (2, 3))          # an extra tick counts for both
+        self.assertEqual(planner.habit_count([D(2), D(4), D(6)], [D(2)], D(3), D(6)), (0, 2))
+        text = self.TEXT.replace("- gym (KA) *weekly", "- gym (KA) (m) *weekly").replace("\t-- with RT\n", "\t-- done Nov02 Nov06\n")
+        ts = planner.parse(text)[0].tasks
+        self.assertEqual((ts[1].effort, ts[1].points, ts[1].reminders[0][0]), ("m", 3, "weekly Mon, Wed, Fri"))
+        self.assertEqual(planner.set_effort(self.TEXT, 2, "s", "gym"), self.TEXT.replace("(KA) *weekly", "(KA) (s) *weekly"))
+        month = planner.to_data([], None, ("month", 2026, 11), planner.parse(text))["planner"]
+        gym = next(x for x in month["habits"] if x["title"] == "gym")
+        self.assertEqual((gym["count"], gym["points"]), ({"done": 2, "days": 13}, 3))     # Nov: 13 Mon/Wed/Fri
+        out = "\n".join(planner.view_week([], D(2), planner.parse(text)))
+        self.assertIn("Habits (done of due)\n", out)
+        self.assertIn("    2/3  @(no project)  gym  (Mon, Wed, Fri)  6/9 pts", out)
 
     def test_archive_last_years_log(self):
         planner.set_today("2027-01-05")
@@ -2090,6 +2386,30 @@ class TestServerPortfolio(Base):
         self.assertEqual((code, out["text"]), (200, "- first (RT)\n"))
         self.assertIn("OPS", [p["name"] for sec in out["data"]["projects"] for p in sec["projects"]])
 
+    def test_hide_projects(self):
+        self.write("Example/backlog.kf", "- sample (KA) Oct14\n")
+        self.write("Example/habits.kf", "- stretch *daily\n")
+        names = lambda d: [p["folder"] for sec in d["projects"] for p in sec["projects"]]
+        d = self.post("/api/parse", {"all": True, "today": "2026-10-12"})[1]
+        self.assertIn("Example", names(d))
+        d = self.post("/api/parse", {"all": True, "today": "2026-10-12", "hide": ["Example"]})[1]
+        self.assertNotIn("Example", names(d) + [t["folder"] for t in d["targets"]] + [h["folder"] for h in d["planner"]["habits"]])
+        self.assertFalse(any(p.startswith("Example/") for p in d["versions"]))
+        code, out = self.post("/api/edit", {"path": "HDC/backlog.kf", "version": d["versions"]["HDC/backlog.kf"], "all": True,
+                                            "hide": ["Example"], "line": 0, "title": "HDC", "op": "task", "value": "b"})
+        self.assertEqual(code, 200)
+        self.assertNotIn("Example", names(out["data"]))
+        self.assertEqual(self.post("/api/parse", {"all": True, "hide": "Example"})[0], 400)
+
+    def test_sort_over_the_api(self):                         # All projects: a folder heading sorts every group
+        self.write("HDC/backlog.kf", "- own\n!- own done\n@Stream\n- a\n~- b\n")
+        d = self.post("/api/parse", {"all": True})[1]
+        code, out = self.post("/api/edit", {"path": "HDC/backlog.kf", "version": d["versions"]["HDC/backlog.kf"], "all": True,
+                                            "line": 0, "title": None, "op": "sort", "value": "all"})
+        self.assertEqual(code, 200)
+        self.assertEqual(out["text"], "!- own done\n- own\n@Stream\n~- b\n- a\n")
+        self.assertEqual(planner.read_notes(os.path.join(self.root, "HDC/backlog.kf"))[0], out["text"])
+
     def test_all_projects_merges_sections_by_title(self):
         self.write("A/backlog.kf", "Fall\n- a\n")
         self.write("B/backlog.kf", "Fall\n- b\nWinter\n- c\n")
@@ -2155,6 +2475,25 @@ class TestServerPortfolio(Base):
         code, d = self.post("/api/parse", {"text": "- x *daily\n\t-- done Dec30\n", "name": "HDC", "habits": True, "year": 2025})
         self.assertEqual(d["projects"][0]["projects"][0]["tasks"][0]["log"], ["2025-12-30"])   # an archive: its own year
 
+    def test_habits_in_upcoming_on_a_backlog_page(self):                 # 2.0.25: the project's own habits, ticked on disk
+        self.write("HDC/habits.kf", "- stretch (s) *daily\n- gym *weekly Mon\n")
+        code, d = self.post("/api/parse", {"text": "- a task\n", "name": "HDC", "today": "2026-11-06"})
+        u = d["upcoming"]["habits"]
+        self.assertEqual([(x["title"], x["next"], x["due"], x["path"]) for x in u],
+                         [("stretch", "2026-11-06", ["2026-11-06"], "HDC/habits.kf"), ("gym", "2026-11-09", [], "HDC/habits.kf")])
+        self.assertEqual((d["upcoming"]["today"]["token"], list(d["versions"])), ("Nov06", ["HDC/habits.kf"]))
+        code, out = self.post("/api/edit", {"path": "HDC/habits.kf", "version": d["versions"]["HDC/habits.kf"], "habits": True,
+                                            "today": "2026-11-06", "line": 1, "title": "stretch", "op": "tick", "value": "Nov06"})
+        self.assertEqual((code, out["text"]), (200, "- stretch (s) *daily\n\t-- done Nov06\n- gym *weekly Mon\n"))
+        d = self.post("/api/parse", {"text": "- a task\n", "name": "HDC", "today": "2026-11-06"})[1]
+        self.assertEqual([(x["title"], x["next"], x["done"]) for x in d["upcoming"]["habits"]],
+                         [("stretch", "2026-11-07", ["2026-11-06"]), ("gym", "2026-11-09", [])])   # ticked: the next one
+        d = self.post("/api/parse", {"text": "- a task\n", "name": "HDC", "habits": True, "today": "2026-11-06"})[1]
+        self.assertEqual(d["upcoming"]["habits"], [])                                     # the Habits page itself: none
+        d = self.post("/api/parse", {"all": True, "today": "2026-11-06"})[1]
+        self.assertEqual([x["title"] for x in d["upcoming"]["habits"]], ["stretch", "gym"])
+        self.assertEqual(self.post("/api/parse", {"text": "- a\n", "today": "2026-11-06"})[1]["upcoming"]["habits"], [])
+
     def test_archive_habit_log(self):
         self.write("HDC/habits.kf", "- stretch *daily\n\t-- done Dec30 Jan02\n")
         v = self.file("HDC/habits.kf")[1]["version"]
@@ -2182,3 +2521,736 @@ class TestServerPortfolio(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestMerge3(unittest.TestCase):                          # 2.1.0: two changes to one file, line by line
+    def m(self, base, mine, theirs):
+        return planner.merge3(base, mine, theirs)
+
+    def test_one_side_or_the_same(self):
+        b = "- a\n- b\n"
+        self.assertEqual(self.m(b, b, "!- a\n- b\n"), ("!- a\n- b\n", []))
+        self.assertEqual(self.m(b, "!- a\n- b\n", b), ("!- a\n- b\n", []))
+        self.assertEqual(self.m(b, "x\n", "x\n"), ("x\n", []))
+
+    def test_different_lines_are_both_kept(self):
+        b = "- a\n- b\n- c\n- d\n"
+        self.assertEqual(self.m(b, "!- a\n- b\n- c\n- d\n", "- a\n- b\n- c\n~- d\n"), ("!- a\n- b\n- c\n~- d\n", []))
+        # next to each other: a status on one side, a new subtask under it on the other
+        self.assertEqual(self.m(b, "- a\n!- b\n- c\n- d\n", "- a\n- b\n\t- sub\n- c\n- d\n"), ("- a\n!- b\n\t- sub\n- c\n- d\n", []))
+        self.assertEqual(self.m(b, "- a\n- b\n\t- sub\n- c\n- d\n", "- a\n!- b\n- c\n- d\n"), ("- a\n!- b\n\t- sub\n- c\n- d\n", []))
+        # a line deleted on one side, another changed on the other
+        self.assertEqual(self.m(b, "- a\n- c\n- d\n", "- a\n- b\n- c\n!- d\n"), ("- a\n- c\n!- d\n", []))
+
+    def test_lines_added_at_the_same_place_are_both_kept(self):
+        b = "@HDC\n- a\n"
+        self.assertEqual(self.m(b, b + "- mine\n", b + "- theirs\n"), (b + "- theirs\n- mine\n", []))
+        self.assertEqual(self.m(b, b + "- same\n", b + "- same\n"), (b + "- same\n", []))
+
+    def test_the_same_line_changed_twice_is_a_conflict(self):
+        text, clashes = self.m("- a\n- b\n", "!- a\n- b\n", "- a (KA)\n- b\n")
+        self.assertEqual(text, "- a (KA)\n- b\n")               # theirs kept; mine reported, never lost
+        self.assertEqual(clashes, [{"line": 1, "base": ["- a\n"], "mine": ["!- a\n"], "theirs": ["- a (KA)\n"]}])
+        text, clashes = self.m("- a\n- b\n", "- a\n- b\n", "- a\n- b\n")
+        self.assertEqual(clashes, [])
+        text, clashes = self.m("- a\n- b\n", "- b\n", "!- a\n- b\n")   # deleted here, changed there
+        self.assertEqual((text, clashes[0]["mine"], clashes[0]["theirs"]), ("!- a\n- b\n", [], ["!- a\n"]))
+
+    def test_line_endings_stay(self):
+        self.assertEqual(self.m("a\r\nb\r\n", "a\r\nB\r\n", "A\r\nb\r\n"), ("A\r\nB\r\n", []))
+        self.assertEqual(self.m("a\nb", "a\nb\nc", "A\nb"), ("A\nb\nc", []))     # no line ending at the end
+        self.assertEqual(self.m("a\nb", "a\nB", "a\nb\n- c"), ("a\nB\n- c", []))
+
+
+class TestLive(Base):                                         # 2.1.0: /api/events and saves that merge
+    write = TestPortfolio.write
+
+    def setUp(self):
+        super().setUp()
+        self.dir = tempfile.TemporaryDirectory()
+        self.root = os.path.realpath(self.dir.name)
+        self.write("HDC/backlog.kf", "- a\n- b\n- c\n")
+        self.server = planner.make_server(0, None, portfolio=self.root)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.dir.cleanup()
+        super().tearDown()
+
+    post, send = TestServer.post, TestServer.send
+
+    def events(self):
+        """Open /api/events; -> a function returning the next `changed` event's data (or None after `wait` s)."""
+        r = urllib.request.urlopen(self.url + "/api/events", timeout=20)
+        self.addCleanup(r.close)
+        self.assertEqual(r.headers["Content-Type"], "text/event-stream")
+        self.assertEqual(r.readline(), b"retry: 2000\n")
+
+        def next_change():
+            event = None
+            while True:
+                line = r.readline()
+                if not line:
+                    return None
+                if line.startswith(b"event: "):
+                    event = line[7:].strip()
+                elif line.startswith(b"data: ") and event == b"changed":
+                    return json.loads(line[6:])
+        return next_change
+
+    def test_a_change_on_disk_reaches_the_page(self):
+        nxt = self.events()
+        time.sleep(0.1)
+        with open(os.path.join(self.root, "HDC", "backlog.kf"), "a") as f:   # edited by hand (or by sync)
+            f.write("- d\n")
+        t0 = time.time()
+        self.assertEqual(nxt(), {"paths": ["HDC/backlog.kf"], "tree": False})
+        self.assertLess(time.time() - t0, planner.SCAN_SECONDS + 1.5)
+        os.makedirs(os.path.join(self.root, "MDM"))                          # a new project: the drawer's tree
+        self.assertEqual(nxt(), {"paths": ["MDM"], "tree": True})
+
+    def test_an_edit_through_the_server_is_told_at_once(self):
+        nxt = self.events()
+        _, ver = planner.read_notes(os.path.join(self.root, "HDC", "backlog.kf"))
+        t0 = time.time()
+        self.assertEqual(self.post("/api/file", {"path": "HDC/backlog.kf", "text": "!- a\n- b\n- c\n", "version": ver})[0], 200)
+        self.assertEqual(nxt()["paths"], ["HDC/backlog.kf"])
+        self.assertLess(time.time() - t0, 1)
+
+    def test_hidden_files_are_not_watched(self):
+        before = planner.scan_files(self.root)
+        self.write(".kafeen/state.json", "{}")
+        self.write("HDC/.DS_Store", "x")
+        self.assertEqual(planner.scan_files(self.root), before)
+
+    def test_a_save_on_an_old_version_merges(self):
+        path = os.path.join(self.root, "HDC", "backlog.kf")
+        base, ver = planner.read_notes(path)
+        with open(path, "w") as f:                                           # another device ticked c meanwhile
+            f.write("- a\n- b\n!- c\n")
+        code, d = self.post("/api/file", {"path": "HDC/backlog.kf", "text": "!- a\n- b\n- c\n", "version": ver, "base": base})
+        self.assertEqual((code, d["merged"], d["text"]), (200, True, "!- a\n- b\n!- c\n"))
+        self.assertEqual(planner.read_notes(path), ("!- a\n- b\n!- c\n", d["version"]))
+        # a clash on the same line is refused as before (the page asks)
+        code, d = self.post("/api/file", {"path": "HDC/backlog.kf", "text": "~- a\n- b\n!- c\n", "version": ver, "base": base})
+        self.assertEqual((code, d["conflict"]), (409, True))
+        self.assertEqual(planner.read_notes(path)[0], "!- a\n- b\n!- c\n")
+        # without a base (an older page): refused as before
+        self.assertEqual(self.post("/api/file", {"path": "HDC/backlog.kf", "text": "x\n", "version": ver})[0], 409)
+
+    def test_a_merge_keeps_crlf(self):
+        path = os.path.join(self.root, "HDC", "backlog.kf")
+        with open(path, "wb") as f:
+            f.write(b"- a\r\n- b\r\n")
+        base, ver = planner.read_notes(path)
+        with open(path, "wb") as f:
+            f.write(b"- a\r\n!- b\r\n")
+        code, d = self.post("/api/file", {"path": "HDC/backlog.kf", "text": "!- a\n- b\n", "version": ver, "base": base.replace("\r\n", "\n")})
+        self.assertEqual(code, 200)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), b"!- a\r\n!- b\r\n")
+
+    def test_closing_the_server_ends_the_stream(self):
+        nxt = self.events()
+        self.server.shutdown()
+        self.server.server_close()
+        self.assertIsNone(nxt())
+        self.server = planner.make_server(0, None)                           # for tearDown
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+
+class TestHub(Base):                                          # 2.1.1: the sync hub (/sync/*)
+    write = TestPortfolio.write
+
+    def setUp(self):
+        super().setUp()
+        self.dir = tempfile.TemporaryDirectory()
+        self.root = os.path.realpath(self.dir.name)
+        self.write("HDC/backlog.kf", "- a\n- b\n- c\n")
+        self.write("HDC/notes/Kick.md", "# hi\n")
+        self.code = planner.setup_hub(self.root)
+        self.start()
+
+    def start(self):
+        self.server = planner.make_server(0, None, portfolio=self.root, hub=True)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def tearDown(self):
+        self.stop()
+        self.dir.cleanup()
+        super().tearDown()
+
+    def call(self, path, payload=None, code=None, device="Laptop"):
+        headers = {"Authorization": "Bearer " + (code or self.code), "X-Kafeen-Device": device}
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(self.url + path, None if payload is None else json.dumps(payload).encode(), headers)
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                body = r.read()
+                return r.status, (json.loads(body) if r.headers["Content-Type"] == "application/json" else body)
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, json.loads(e.read())
+
+    def put(self, rel, text, base, device="Laptop"):
+        return self.call("/sync/put", {"path": rel, "base": base, "data": base64.b64encode(text.encode()).decode()}, device=device)
+
+    def disk(self, rel):
+        with open(os.path.join(self.root, *rel.split("/")), encoding="utf-8", newline="") as f:
+            return f.read()
+
+    def sha(self, text):
+        return planner._sha(text.encode())
+
+    def test_setup(self):
+        self.assertTrue(self.code.startswith("kfn-"))
+        with open(os.path.join(self.root, ".kafeen", "hub.json")) as f:
+            self.assertNotIn(self.code, f.read())                       # only its hash is kept
+        with self.assertRaises(ValueError):
+            planner.setup_hub(self.root)
+        self.assertNotEqual(planner.setup_hub(self.root, new=True), self.code)
+        with self.assertRaises(ValueError):                             # not a hub: refused
+            planner.make_server(0, None, portfolio=tempfile.mkdtemp(), hub=True)
+
+    def test_the_pairing_code_is_needed(self):
+        self.assertEqual(self.call("/sync/state", code="kfn-wrong")[0], 401)
+        req = urllib.request.Request(self.url + "/sync/state")
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(req)
+        e.exception.close()
+        self.assertEqual(e.exception.code, 401)
+        self.assertEqual(self.call("/sync/put", {"path": "x.kf", "data": ""}, code="nope")[0], 401)
+        plain = planner.make_server(0, None, portfolio=self.root)       # not a hub: no /sync at all
+        threading.Thread(target=plain.serve_forever, daemon=True).start()
+        self.addCleanup(plain.server_close)
+        self.addCleanup(plain.shutdown)
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{plain.server_address[1]}/sync/state",
+                                                          headers={"Authorization": "Bearer " + self.code}))
+        e.exception.close()
+        self.assertEqual(e.exception.code, 404)
+
+    def test_state_and_blobs(self):
+        code, st = self.call("/sync/state")
+        self.assertEqual(code, 200)
+        self.assertEqual(st["files"], {"HDC/backlog.kf": self.sha("- a\n- b\n- c\n"), "HDC/notes/Kick.md": self.sha("# hi\n")})
+        self.assertEqual(st["dirs"], ["HDC", "HDC/notes"])               # .kafeen is never listed
+        self.assertEqual(self.call("/sync/blob/" + st["files"]["HDC/backlog.kf"]), (200, b"- a\n- b\n- c\n"))
+        self.assertEqual(self.call("/sync/blob/" + "0" * 64)[0], 404)
+        self.assertEqual(self.call("/sync/blob/../hub.json")[0], 404)
+
+    def test_put(self):
+        base = self.sha("- a\n- b\n- c\n")
+        code, d = self.put("HDC/backlog.kf", "!- a\n- b\n- c\n", base)
+        self.assertEqual((code, d["status"], d["hash"]), (200, "ok", self.sha("!- a\n- b\n- c\n")))
+        self.assertEqual(self.disk("HDC/backlog.kf"), "!- a\n- b\n- c\n")
+        # another device, still on the old base, ticked c: merged
+        code, d = self.put("HDC/backlog.kf", "- a\n- b\n!- c\n", base, device="Desktop")
+        self.assertEqual((d["status"], base64.b64decode(d["data"])), ("merged", b"!- a\n- b\n!- c\n"))
+        self.assertEqual(self.disk("HDC/backlog.kf"), "!- a\n- b\n!- c\n")
+        # the same line changed differently: a conflict, the hub's file untouched
+        code, d = self.put("HDC/backlog.kf", "~- a\n- b\n- c\n", base, device="Phone")
+        self.assertEqual((d["status"], d["hash"]), ("conflict", self.sha("!- a\n- b\n!- c\n")))
+        self.assertEqual(d["clashes"][0]["mine"], ["~- a\n"])
+        self.assertEqual(self.disk("HDC/backlog.kf"), "!- a\n- b\n!- c\n")
+        # a new file, in a new folder
+        self.assertEqual(self.put("MDM/backlog.kf", "- x\r\n", None)[1]["status"], "ok")
+        self.assertEqual(self.disk("MDM/backlog.kf"), "- x\r\n")         # bytes exactly as sent
+        # unchanged: nothing logged
+        seq = self.call("/sync/state")[1]["seq"]
+        self.assertEqual(self.put("MDM/backlog.kf", "- x\r\n", None)[1]["status"], "ok")
+        self.assertEqual(self.call("/sync/state")[1]["seq"], seq)
+
+    def test_bad_paths_are_refused(self):
+        for rel in ("../x.kf", ".kafeen/hub.json", "HDC/.trash/x", "/etc/x", "HDC//x", "a\\b", ""):
+            self.assertEqual(self.put(rel, "x", None)[0], 400, rel)
+        self.assertFalse(os.path.exists(os.path.join(os.path.dirname(self.root), "x.kf")))
+
+    def test_delete_and_folders(self):
+        h = self.sha("# hi\n")
+        self.assertEqual(self.call("/sync/delete", {"path": "HDC/notes/Kick.md", "base": "0" * 64})[1]["status"], "changed")
+        self.assertEqual(self.call("/sync/delete", {"path": "HDC/notes/Kick.md", "base": h})[1]["status"], "ok")
+        self.assertFalse(os.path.exists(os.path.join(self.root, "HDC", "notes", "Kick.md")))
+        self.assertEqual(self.disk(".trash/HDC/notes/Kick.md"), "# hi\n")  # moved, never removed
+        self.assertEqual(self.call("/sync/mkdir", {"path": "HDC/notes/Client"})[1]["status"], "ok")
+        self.assertTrue(os.path.isdir(os.path.join(self.root, "HDC", "notes", "Client")))
+        self.assertEqual(self.call("/sync/rmdir", {"path": "HDC"})[1]["status"], "changed")   # still has files
+        self.assertEqual(self.call("/sync/rmdir", {"path": "HDC/notes/Client"})[1]["status"], "ok")
+        st = self.call("/sync/state")[1]
+        self.assertNotIn("HDC/notes/Kick.md", st["files"])
+        self.assertEqual(st["dirs"], ["HDC", "HDC/notes"])
+
+    def test_changes_are_numbered_and_wait(self):
+        seq = self.call("/sync/state")[1]["seq"]
+        self.assertEqual(self.call(f"/sync/changes?since={seq}&wait=0")[1]["changes"], [])
+        got = {}
+        t = threading.Thread(target=lambda: got.update(r=self.call(f"/sync/changes?since={seq}&wait=10")))
+        t.start()
+        time.sleep(0.3)
+        t0 = time.time()
+        self.put("HDC/backlog.kf", "!- a\n- b\n- c\n", self.sha("- a\n- b\n- c\n"), device="Desktop")
+        t.join()
+        self.assertLess(time.time() - t0, 2)                            # woke at once
+        [e] = got["r"][1]["changes"]
+        self.assertEqual((e["seq"], e["kind"], e["path"], e["device"]), (seq + 1, "put", "HDC/backlog.kf", "Desktop"))
+        self.assertEqual(self.call("/sync/changes?since=999&wait=0")[1]["reset"], True)
+
+    def test_edits_on_the_hub_are_logged(self):
+        seq = self.call("/sync/state")[1]["seq"]
+        with open(os.path.join(self.root, "HDC", "backlog.kf"), "a") as f:   # by hand, or on the hub's own page
+            f.write("- d\n")
+        d = self.call(f"/sync/changes?since={seq}&wait={planner.SCAN_SECONDS + 3}")[1]
+        self.assertEqual([(e["kind"], e["path"], e["device"]) for e in d["changes"]], [("put", "HDC/backlog.kf", "hub")])
+
+    def test_the_log_survives_a_restart(self):
+        self.put("HDC/backlog.kf", "!- a\n- b\n- c\n", self.sha("- a\n- b\n- c\n"))
+        seq = self.call("/sync/state")[1]["seq"]
+        self.stop()
+        with open(os.path.join(self.root, "HDC", "backlog.kf"), "a") as f:   # changed while the hub was off
+            f.write("- d\n")
+        self.start()
+        st = self.call("/sync/state")[1]
+        self.assertEqual(st["seq"], seq + 1)
+        self.assertEqual(st["files"]["HDC/backlog.kf"], self.sha("!- a\n- b\n- c\n- d\n"))
+        old = self.call(f"/sync/changes?since={seq - 1}&wait=0")[1]["changes"]
+        self.assertEqual([e["seq"] for e in old], [seq, seq + 1])
+
+    def test_cli_setup_hub(self):
+        folder = os.path.join(self.root, "Other")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            planner.main(["planner.py", "--setup-hub", folder])
+        self.assertIn("kfn-", out.getvalue())
+        self.assertTrue(os.path.exists(os.path.join(folder, ".kafeen", "hub.json")))
+        with self.assertRaises(SystemExit):
+            planner.main(["planner.py", "--setup-hub", folder])           # already one
+        with self.assertRaises(SystemExit):
+            planner.main(["planner.py", "--serve", "--hub", "notes.txt"])  # a hub serves the Projects folder
+
+
+class SyncBase(Base):                                         # a hub and two paired devices, A and B (2.1.2)
+    def setUp(self):
+        super().setUp()
+        self.tmp = tempfile.TemporaryDirectory()
+        base = os.path.realpath(self.tmp.name)
+        self.hubdir, self.a, self.b = (os.path.join(base, n) for n in ("hub", "A", "B"))
+        for d in (self.hubdir, self.a, self.b):
+            os.makedirs(d)
+        self.put(self.hubdir, "HDC/backlog.kf", "- a\n- b\n- c\n")
+        self.code = planner.setup_hub(self.hubdir)
+        self.hub = planner.make_server(0, None, portfolio=self.hubdir, hub=True)
+        self.url = f"http://127.0.0.1:{self.hub.server_address[1]}"
+        threading.Thread(target=self.hub.serve_forever, daemon=True).start()
+        planner.pair(self.a, self.url, self.code, "A")
+        planner.pair(self.b, self.url, self.code, "B")
+        self.ca, self.cb = planner.SyncClient(self.a), planner.SyncClient(self.b)
+
+    def tearDown(self):
+        self.hub.shutdown()
+        self.hub.server_close()
+        self.tmp.cleanup()
+        super().tearDown()
+
+    @staticmethod
+    def put(root, rel, text):
+        p = os.path.join(root, *rel.split("/"))
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+        st = os.stat(p)                                  # a new mtime even within the same clock tick
+        os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+
+    @staticmethod
+    def get(root, rel):
+        p = os.path.join(root, *rel.split("/"))
+        if not os.path.exists(p):
+            return None
+        with open(p, encoding="utf-8", newline="") as f:
+            return f.read()
+
+
+
+class TestDeviceSync(SyncBase):                               # 2.1.2: devices paired with a hub
+    def test_pair(self):
+        with open(os.path.join(self.a, ".kafeen", "device.json")) as f:
+            conf = json.load(f)
+        self.assertEqual((conf["hub"], conf["name"], conf["base"]), (self.url, "A", {}))
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.a, ".kafeen", "device.json")).st_mode), 0o600)
+        with self.assertRaises(ValueError):
+            planner.pair(self.b, self.url, "kfn-wrong")
+        with self.assertRaises(ValueError):
+            planner.pair(self.hubdir, self.url, self.code)                # the hub itself
+        with self.assertRaises(ValueError):
+            planner.pair(self.b, "http://127.0.0.1:1", self.code)         # nobody there
+
+    def test_new_code_while_running(self):                           # 2.1.6: no restarts needed
+        self.ca.round()
+        new = planner.setup_hub(self.hubdir, new=True)                   # the running hub takes it at once
+        with self.assertRaises(ValueError):
+            self.ca.round()                                              # the old code is refused
+        planner.pair(self.a, self.url, new)                              # paired again while A's client runs
+        self.ca._save()                                                  # the running client doesn't write it back
+        with open(os.path.join(self.a, ".kafeen", "device.json")) as f:
+            conf = json.load(f)
+        self.assertEqual((conf["code"], conf["name"]), (new, "A"))       # same hub: name and what was agreed kept
+        self.assertIn("HDC/backlog.kf", conf["base"])
+        self.put(self.a, "HDC/backlog.kf", "!- a\n- b\n- c\n")
+        self.assertEqual(self.ca.round()["pushed"], 1)                   # and it syncs with the new code
+        self.assertEqual(self.get(self.hubdir, "HDC/backlog.kf"), "!- a\n- b\n- c\n")
+        os.remove(os.path.join(self.a, ".kafeen", "device.json"))       # --unpair while running
+        with self.assertRaises(ValueError):
+            self.ca.round()
+        self.assertFalse(os.path.exists(os.path.join(self.a, ".kafeen", "device.json")))
+
+    def test_first_sync_and_edits_both_ways(self):
+        self.assertEqual(self.ca.round()["pulled"], 2)                    # HDC/ and its backlog
+        self.assertEqual(self.get(self.a, "HDC/backlog.kf"), "- a\n- b\n- c\n")
+        self.cb.round()
+        self.put(self.a, "HDC/backlog.kf", "!- a\n- b\n- c\n")            # A ticks a
+        self.put(self.a, "MDM/notes/Plan.md", "# plan\n")                 # and makes a page in a new project
+        self.assertEqual(self.ca.round()["pushed"], 4)
+        self.assertEqual(self.get(self.hubdir, "HDC/backlog.kf"), "!- a\n- b\n- c\n")
+        self.cb.round()
+        self.assertEqual(self.get(self.b, "HDC/backlog.kf"), "!- a\n- b\n- c\n")
+        self.assertEqual(self.get(self.b, "MDM/notes/Plan.md"), "# plan\n")
+        self.assertEqual(self.cb.round(), {"pulled": 0, "pushed": 0, "merged": 0, "conflicts": 0})   # in step
+
+    def test_empty_folders_settle(self):                              # 2.1.5: a pushed or pulled empty folder stays
+        still = {"pulled": 0, "pushed": 0, "merged": 0, "conflicts": 0}
+        self.ca.round()
+        os.makedirs(os.path.join(self.a, "HDC", "archive"))              # empty on A
+        os.makedirs(os.path.join(self.hubdir, "HDC", "notes"))           # empty on the hub
+        self.ca.round()
+        for _ in range(3):
+            self.assertEqual(self.ca.round(), still)
+        for d in ("HDC/archive", "HDC/notes"):
+            self.assertTrue(os.path.isdir(os.path.join(self.a, d)), d)
+            self.assertTrue(os.path.isdir(os.path.join(self.hubdir, d)), d)
+        self.assertFalse(os.path.exists(os.path.join(self.a, ".trash")))
+        self.assertFalse(os.path.exists(os.path.join(self.hubdir, ".trash")))
+        seq = self.ca._req("GET", "/sync/state")["seq"]
+        self.ca.round()
+        self.assertEqual(self.ca._req("GET", "/sync/state")["seq"], seq)     # nothing more logged
+
+    def test_offline_edits_merge(self):
+        self.ca.round(); self.cb.round()
+        self.put(self.a, "HDC/backlog.kf", "!- a\n- b\n- c\n")            # both edit while apart
+        self.put(self.b, "HDC/backlog.kf", "- a\n- b\n~- c\n")
+        self.ca.round()
+        self.assertEqual(self.cb.round()["merged"], 1)
+        self.assertEqual(self.get(self.b, "HDC/backlog.kf"), "!- a\n- b\n~- c\n")
+        self.ca.round()
+        self.assertEqual(self.get(self.a, "HDC/backlog.kf"), "!- a\n- b\n~- c\n")
+        self.assertEqual(self.get(self.hubdir, "HDC/backlog.kf"), "!- a\n- b\n~- c\n")
+
+    def test_a_clash_keeps_both(self):
+        self.ca.round(); self.cb.round()
+        self.put(self.a, "HDC/backlog.kf", "!- a\n- b\n- c\n")
+        self.put(self.b, "HDC/backlog.kf", "~- a\n- b\n- c\n")
+        self.ca.round()
+        self.assertEqual(self.cb.round()["conflicts"], 1)
+        self.assertEqual(self.get(self.b, "HDC/backlog.kf"), "!- a\n- b\n- c\n")      # the hub's version here
+        [name] = os.listdir(os.path.join(self.b, ".kafeen", "conflicts"))
+        with open(os.path.join(self.b, ".kafeen", "conflicts", name)) as f:
+            rec = json.load(f)
+        self.assertEqual((rec["path"], rec["device"]), ("HDC/backlog.kf", "B"))
+        self.assertEqual(self.cb.blob(rec["mine"]), b"~- a\n- b\n- c\n")             # B's version, kept aside
+        self.assertEqual(self.cb.status["conflicts"], 1)
+
+    def test_deletes_go_to_trash_everywhere(self):
+        self.put(self.hubdir, "HDC/notes/Old.md", "old\n")
+        self.ca.round(); self.cb.round()
+        os.remove(os.path.join(self.a, "HDC", "notes", "Old.md"))
+        self.ca.round()
+        self.assertIsNone(self.get(self.hubdir, "HDC/notes/Old.md"))
+        self.assertEqual(self.get(self.hubdir, ".trash/HDC/notes/Old.md"), "old\n")
+        self.cb.round()
+        self.assertIsNone(self.get(self.b, "HDC/notes/Old.md"))
+        self.assertEqual(self.get(self.b, ".trash/HDC/notes/Old.md"), "old\n")
+
+    def test_an_edit_beats_a_delete(self):
+        self.put(self.hubdir, "HDC/notes/Old.md", "old\n")
+        self.ca.round(); self.cb.round()
+        self.put(self.a, "HDC/notes/Old.md", "old, edited\n")
+        self.ca.round()
+        os.remove(os.path.join(self.b, "HDC", "notes", "Old.md"))         # B deleted it meanwhile
+        self.cb.round()
+        self.assertEqual(self.get(self.b, "HDC/notes/Old.md"), "old, edited\n")
+        self.assertEqual(self.get(self.hubdir, "HDC/notes/Old.md"), "old, edited\n")
+
+    def test_a_renamed_project_follows(self):
+        self.ca.round(); self.cb.round()
+        os.rename(os.path.join(self.a, "HDC"), os.path.join(self.a, "Harbour"))
+        self.ca.round()
+        self.assertEqual(self.get(self.hubdir, "Harbour/backlog.kf"), "- a\n- b\n- c\n")
+        self.assertFalse(os.path.exists(os.path.join(self.hubdir, "HDC")))
+        self.cb.round()
+        self.assertEqual(self.get(self.b, "Harbour/backlog.kf"), "- a\n- b\n- c\n")
+        self.assertFalse(os.path.exists(os.path.join(self.b, "HDC")))
+
+    def test_pairing_a_folder_with_different_notes(self):
+        self.put(self.a, "HDC/backlog.kf", "- mine\n")                    # this device had its own copy
+        n = self.ca.round()
+        self.assertEqual(n["conflicts"], 1)
+        self.assertEqual(self.get(self.a, "HDC/backlog.kf"), "- a\n- b\n- c\n")
+        self.assertEqual(len(os.listdir(os.path.join(self.a, ".kafeen", "conflicts"))), 1)
+
+    def test_offline_and_back(self):
+        self.ca.round()
+        self.hub.shutdown()
+        self.hub.server_close()
+        self.put(self.a, "HDC/backlog.kf", "!- a\n- b\n- c\n")
+        with self.assertRaises(OSError):
+            self.ca.round()
+        self.assertEqual(self.ca.waiting(), 1)
+        port = int(self.url.rsplit(":", 1)[1])
+        self.hub = planner.make_server(port, None, portfolio=self.hubdir, hub=True)   # the hub is back
+        threading.Thread(target=self.hub.serve_forever, daemon=True).start()
+        self.assertEqual(self.ca.round()["pushed"], 1)
+        self.assertEqual(self.get(self.hubdir, "HDC/backlog.kf"), "!- a\n- b\n- c\n")
+        self.assertEqual(self.ca.waiting(), 0)
+
+    def test_live_between_two_servers(self):
+        sa = planner.make_server(0, None, portfolio=self.a)
+        sb = planner.make_server(0, None, portfolio=self.b)
+        for srv in (sa, sb):
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+        deadline = time.time() + 10
+        while self.get(self.b, "HDC/backlog.kf") is None and time.time() < deadline:
+            time.sleep(0.1)
+        self.assertEqual(self.get(self.b, "HDC/backlog.kf"), "- a\n- b\n- c\n")
+        ua = f"http://127.0.0.1:{sa.server_address[1]}"
+        req = urllib.request.Request(ua + "/api/edit", json.dumps({"path": "HDC/backlog.kf", "version": planner.read_notes(
+            os.path.join(self.a, "HDC", "backlog.kf"))[1], "line": 2, "title": "b", "op": "status", "value": "done",
+            "name": "HDC"}).encode(), {"Content-Type": "application/json"})
+        t0 = time.time()
+        with urllib.request.urlopen(req) as r:
+            self.assertEqual(r.status, 200)
+        while self.get(self.b, "HDC/backlog.kf") != "- a\n!- b\n- c\n" and time.time() - t0 < 10:
+            time.sleep(0.05)
+        self.assertEqual(self.get(self.b, "HDC/backlog.kf"), "- a\n!- b\n- c\n")
+        self.assertLess(time.time() - t0, 3)                              # live: within a couple of seconds
+        with urllib.request.urlopen(f"http://127.0.0.1:{sb.server_address[1]}/api/sync") as r:
+            st = json.loads(r.read())
+        self.assertEqual((st["state"], st["name"]), ("synced", "B"))
+
+
+class TestClashes(SyncBase):                            # 2.1.3: choosing between the two versions of a clash
+    def clash(self, mine, theirs, base="- a\n- b\n- c\n"):
+        """A on the hub with `theirs`, B with `mine` while apart: B's round sets its version aside."""
+        self.put(self.hubdir, "HDC/backlog.kf", base)
+        self.ca.round(); self.cb.round()
+        self.put(self.a, "HDC/backlog.kf", theirs)
+        self.put(self.b, "HDC/backlog.kf", mine)
+        self.ca.round()
+        self.assertEqual(self.cb.round()["conflicts"], 1)
+        [c] = planner.list_clashes(self.b)
+        return c
+
+    def test_list(self):
+        c = self.clash("~- a\n- b\n- c\n", "!- a\n- b\n- c\n")
+        self.assertEqual((c["path"], c["device"], c["whole"]), ("HDC/backlog.kf", "B", False))
+        self.assertEqual(c["clashes"], [{"line": 1, "base": ["- a\n"], "mine": ["~- a\n"], "theirs": ["!- a\n"]}])
+        self.assertEqual(planner.list_clashes(self.a), [])
+
+    def test_keep_mine_theirs_or_both(self):
+        c = self.clash("~- a\n- b\n- c\n", "!- a\n- b\n- c\n")
+        self.put(self.b, "HDC/backlog.kf", "!- a\n- b\n- c\n- d\n")           # edited since, elsewhere in the file
+        out = planner.resolve_clash(self.b, c["id"], ["mine"])
+        self.assertEqual(self.get(self.b, "HDC/backlog.kf"), "~- a\n- b\n- c\n- d\n")
+        self.assertEqual(out["before"], "!- a\n- b\n- c\n- d\n")              # for Undo
+        self.assertEqual(planner.list_clashes(self.b), [])
+        self.assertTrue(os.listdir(os.path.join(self.b, ".kafeen", "conflicts", "resolved")))
+        with self.assertRaises(ValueError):
+            planner.resolve_clash(self.b, c["id"], ["mine"])                   # done already
+
+    def test_keep_both(self):
+        c = self.clash("- a (KA)\n- b\n- c\n", "- a (RT)\n- b\n- c\n")
+        planner.resolve_clash(self.b, c["id"], ["both"])
+        self.assertEqual(self.get(self.b, "HDC/backlog.kf"), "- a (RT)\n- a (KA)\n- b\n- c\n")
+
+    def test_keep_theirs_writes_nothing(self):
+        c = self.clash("~- a\n- b\n- c\n", "!- a\n- b\n- c\n")
+        before = os.stat(os.path.join(self.b, "HDC", "backlog.kf")).st_mtime_ns
+        planner.resolve_clash(self.b, c["id"], ["theirs"])
+        self.assertEqual(os.stat(os.path.join(self.b, "HDC", "backlog.kf")).st_mtime_ns, before)
+        self.assertEqual(planner.list_clashes(self.b), [])
+
+    def test_changed_since_is_refused(self):
+        c = self.clash("~- a\n- b\n- c\n", "!- a\n- b\n- c\n")
+        self.put(self.b, "HDC/backlog.kf", "!- a, renamed\n- b\n- c\n")        # the kept line itself changed
+        with self.assertRaises(ValueError):
+            planner.resolve_clash(self.b, c["id"], ["mine"])
+        self.assertEqual(len(planner.list_clashes(self.b)), 1)                 # still there to choose
+        planner.resolve_clash(self.b, c["id"], ["dismiss"])
+        self.assertEqual(planner.list_clashes(self.b), [])
+
+    def test_a_deleted_line(self):
+        c = self.clash("- a\n- c\n", "!- b\n- a\n- c\n", base="- b\n- a\n- c\n")
+        self.assertEqual((c["clashes"][0]["mine"], c["clashes"][0]["theirs"]), ([], ["!- b\n"]))
+        planner.resolve_clash(self.b, c["id"], ["mine"])
+        self.assertEqual(self.get(self.b, "HDC/backlog.kf"), "- a\n- c\n")
+
+    def test_whole_files(self):
+        self.put(self.a, "HDC/backlog.kf", "- mine\n")                        # different from the start
+        self.ca.round()
+        [c] = planner.list_clashes(self.a)
+        self.assertEqual((c["whole"], c["mine"]), (True, "- mine\n"))
+        out = planner.resolve_clash(self.a, c["id"], ["both"])
+        self.assertEqual(out["copy"], "HDC/backlog (from A).kf")
+        self.assertEqual(self.get(self.a, "HDC/backlog (from A).kf"), "- mine\n")
+        self.assertEqual(self.get(self.a, "HDC/backlog.kf"), "- a\n- b\n- c\n")
+
+    def test_bad_requests(self):
+        for cid in ("../x", "", None, "20260101-000000-1"):
+            with self.assertRaises(ValueError):
+                planner.resolve_clash(self.b, cid, ["mine"])
+        c = self.clash("~- a\n- b\n- c\n", "!- a\n- b\n- c\n")
+        for choices in (["nope"], "mine", ["mine", "mine"]):
+            with self.assertRaises(ValueError):
+                planner.resolve_clash(self.b, c["id"], choices)
+
+    def test_api(self):
+        c = self.clash("~- a\n- b\n- c\n", "!- a\n- b\n- c\n")
+        sb = planner.make_server(0, None, portfolio=self.b, sync=False)
+        threading.Thread(target=sb.serve_forever, daemon=True).start()
+        self.addCleanup(sb.server_close)
+        self.addCleanup(sb.shutdown)
+        url = f"http://127.0.0.1:{sb.server_address[1]}"
+        with urllib.request.urlopen(url + "/api/clashes") as r:
+            self.assertEqual([x["id"] for x in json.loads(r.read())["clashes"]], [c["id"]])
+        req = urllib.request.Request(url + "/api/clashes", json.dumps({"id": c["id"], "choices": ["mine"]}).encode(),
+                                     {"Content-Type": "application/json"})
+        with urllib.request.urlopen(req) as r:
+            self.assertEqual(json.loads(r.read())["path"], "HDC/backlog.kf")
+        self.assertEqual(self.get(self.b, "HDC/backlog.kf"), "~- a\n- b\n- c\n")
+        self.assertEqual(sb.sync.status["conflicts"], 0)
+
+
+class TestInstall(SyncBase):                                  # 2.1.4: synced settings, backups, start at login
+    def test_settings(self):
+        self.assertEqual(planner.read_settings(self.a), ({}, None))
+        self.assertEqual(planner.write_settings(self.a, {"defWho": "KA", "hiddenProjects": ["Example"]}),
+                         {"defWho": "KA", "hiddenProjects": ["Example"]})
+        self.assertEqual(self.get(self.a, "settings.json"), '{\n  "defWho": "KA",\n  "hiddenProjects": ["Example"]\n}\n')
+        for bad in ({"theme": "dark"}, {"defEffort": "huge"}, {"defWho": 3}, {"hiddenProjects": "Example"}, "x"):
+            with self.assertRaises(ValueError):
+                planner.write_settings(self.a, bad)
+        self.put(self.a, "settings.json", '{"defWho": "KA", "evil": 1, "defEffort": 7}')   # edited by hand: the good ones
+        self.assertEqual(planner.read_settings(self.a)[0], {"defWho": "KA"})
+
+    def test_settings_follow_you(self):
+        self.ca.round(); self.cb.round()
+        planner.write_settings(self.a, {"defWho": "KA"})
+        planner.write_settings(self.b, {"defEffort": "m"})       # another setting, on another device, while apart
+        self.ca.round(); self.cb.round(); self.ca.round()
+        for d in (self.a, self.b):
+            self.assertEqual(planner.read_settings(d)[0], {"defWho": "KA", "defEffort": "m"})
+        planner.write_settings(self.a, {"defWho": "RT"})         # then both change the same setting: the device that
+        planner.write_settings(self.b, {"defWho": "JS", "hiddenProjects": ["Example"]})   # syncs later wins; no clash
+        self.ca.round(); self.cb.round(); self.ca.round()
+        for d in (self.a, self.b):
+            self.assertEqual(planner.read_settings(d)[0], {"defWho": "JS", "defEffort": "m", "hiddenProjects": ["Example"]})
+        self.assertEqual(planner.list_clashes(self.b), [])
+
+    def test_settings_api(self):
+        sa = planner.make_server(0, None, portfolio=self.a, sync=False)
+        threading.Thread(target=sa.serve_forever, daemon=True).start()
+        self.addCleanup(sa.server_close)
+        self.addCleanup(sa.shutdown)
+        url = f"http://127.0.0.1:{sa.server_address[1]}/api/settings"
+        req = urllib.request.Request(url, json.dumps({"set": {"defEffort": "s"}}).encode(), {"Content-Type": "application/json"})
+        with urllib.request.urlopen(req) as r:
+            self.assertEqual(json.loads(r.read()), {"settings": {"defEffort": "s"}})
+        with urllib.request.urlopen(url) as r:
+            self.assertEqual(json.loads(r.read()), {"settings": {"defEffort": "s"}})
+        bad = urllib.request.Request(url, json.dumps({"set": {"x": 1}}).encode(), {"Content-Type": "application/json"})
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(bad)
+        e.exception.close()
+        self.assertEqual(e.exception.code, 409)
+        with urllib.request.urlopen(f"http://127.0.0.1:{sa.server_address[1]}/api/portfolio") as r:
+            self.assertNotIn("settings.json", json.dumps(json.loads(r.read())))   # not a project
+
+    def test_backups(self):
+        import zipfile
+        self.put(self.hubdir, ".trash/old.kf", "gone\n")
+        shutil.rmtree(os.path.join(self.hubdir, ".kafeen", "backups"), ignore_errors=True)   # the hub's own, at start
+        self.assertTrue(planner.backup_due(self.hubdir))
+        p = planner.hub_backup(self.hubdir, datetime(2026, 11, 21, 3, 0))
+        with zipfile.ZipFile(p) as z:
+            self.assertEqual(z.namelist(), ["HDC/backlog.kf"])            # the notes, not .kafeen or .trash
+            self.assertEqual(z.read("HDC/backlog.kf"), b"- a\n- b\n- c\n")
+        self.assertFalse(planner.backup_due(self.hubdir, datetime(2026, 11, 21, 20, 0)))
+        self.assertTrue(planner.backup_due(self.hubdir, datetime(2026, 11, 22, 3, 0)))
+        for day in range(1, 35):                                         # only the newest 30 stay
+            planner.hub_backup(self.hubdir, datetime(2026, 10, 1) + timedelta(days=day))
+        names = sorted(os.listdir(os.path.join(self.hubdir, ".kafeen", "backups")))
+        self.assertEqual((len(names), names[-1]), (30, "2026-11-21-0300.zip"))
+
+    def test_old_versions_are_pruned(self):
+        hub = self.hub.hub
+        self.ca.round()
+        self.put(self.a, "HDC/backlog.kf", "!- a\n- b\n- c\n")
+        self.ca.round()
+        old = planner._sha(b"- a\n- b\n- c\n")
+        self.assertIsNotNone(hub.blob(old))
+        self.assertEqual(planner.prune_blobs(hub), 0)                    # not old yet
+        past = time.time() - 100 * 86400
+        for n in os.listdir(hub.blobs):
+            os.utime(os.path.join(hub.blobs, n), (past, past))
+        self.assertEqual(planner.prune_blobs(hub), 1)                    # the old version; the current one stays
+        self.assertIsNone(hub.blob(old))
+        self.assertIsNotNone(hub.blob(planner._sha(b"!- a\n- b\n- c\n")))
+
+    def test_autostart_files(self):
+        py, script, home = "/usr/bin/python3", "/opt/kafeen/planner.py", "/home/k"
+        path, unit, start, stop = planner.autostart_plan("Linux", True, 8765, py, script, home)
+        self.assertEqual(path, "/home/k/.config/systemd/user/kafeen-hub.service")
+        self.assertIn("ExecStart=/usr/bin/python3 /opt/kafeen/planner.py --serve --no-browser --port 8765 --hub --host 0.0.0.0\n", unit)
+        self.assertIn("WantedBy=default.target", unit)
+        self.assertEqual(start[-1], ["systemctl", "--user", "enable", "--now", "kafeen-hub.service"])
+        path, plist, start, stop = planner.autostart_plan("Darwin", False, 8765, py, script, "/Users/k", uid=501)
+        self.assertEqual(path, "/Users/k/Library/LaunchAgents/com.kafeen.kafeen.plist")
+        self.assertIn("<array>\n\t\t<string>/usr/bin/python3</string>\n\t\t<string>/opt/kafeen/planner.py</string>\n"
+                      "\t\t<string>--serve</string>\n\t\t<string>--no-browser</string>\n\t\t<string>--port</string>\n"
+                      "\t\t<string>8765</string>\n\t</array>", plist)
+        self.assertIn("<key>RunAtLoad</key>\n\t<true/>\n\t<key>KeepAlive</key>\n\t<true/>", plist)
+        try:
+            import plistlib                                              # where the XML library works: a valid plist
+            self.assertEqual(plistlib.loads(plist.encode())["Label"], "com.kafeen.kafeen")
+        except ImportError:
+            pass
+        self.assertEqual(start, [["launchctl", "bootstrap", "gui/501", path]])
+        with unittest.mock.patch.dict(os.environ, {"APPDATA": r"C:\Users\k\AppData\Roaming"}):
+            path, cmd, start, stop = planner.autostart_plan("Windows", False, 8765, r"C:\Python\python.exe", r"C:\KAFEEN Planner\planner.py", r"C:\Users\k")
+        self.assertTrue(path.endswith("KAFEEN Planner.cmd") and "Startup" in path)
+        self.assertIn('"C:\\KAFEEN Planner\\planner.py" --serve --no-browser --port 8765', cmd)
+        with self.assertRaises(ValueError):
+            planner.autostart_plan("Plan9")
+
+    def test_autostart_on_and_off(self):
+        with tempfile.TemporaryDirectory() as home, \
+                unittest.mock.patch("os.path.expanduser", return_value=home), \
+                unittest.mock.patch("platform.system", return_value="Linux"), \
+                unittest.mock.patch("subprocess.run") as run:
+            run.return_value = unittest.mock.Mock(returncode=0, stdout="", stderr="")
+            out = planner.autostart(True)
+            unit = os.path.join(home, ".config", "systemd", "user", "kafeen.service")
+            self.assertTrue(os.path.exists(unit))
+            self.assertIn("http://localhost:8765", out[-1])
+            self.assertEqual(run.call_args_list[-1].args[0], ["systemctl", "--user", "enable", "--now", "kafeen.service"])
+            planner.autostart(False)
+            self.assertFalse(os.path.exists(unit))
+            self.assertEqual(planner.autostart(False), ["KAFEEN wasn't set to start at login."])
