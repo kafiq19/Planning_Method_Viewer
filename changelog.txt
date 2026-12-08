@@ -5,6 +5,66 @@ Newest first. Versions are MAJOR.MINOR.PATCH. Each entry lists what changed
 for people using the tool, then notes for anyone working on the code.
 
 
+2.1.10  2026-12-07  README: one server for the hub and the page
+-------------------------------------------------
+- README: a new section under Sync, "One server for everything": run the
+  hub and the web page (also behind nginx) as one server with --login,
+  from one copy of the folder; a systemd user service to keep it running;
+  why two servers on port 8765 clash; how to move the hub to another
+  folder.
+
+
+2.1.9  2026-12-07  No password by default; --login turns it on
+-------------------------------------------------
+(Made on the home server as 2.0.17, then merged with 2.1.7.)
+- Changed: python planner.py --serve has no password, even if one is
+  set. Add --login to ask for it (set it first with --set-password).
+  Behind nginx, run --serve --login.
+- Changed: --host works without --login again (as in 2.0.13 and the sync
+  hub, for a network you trust), and says so when it starts; add --login
+  for a password.
+- Fixed: an unknown option after --serve (a typo, or --no-login) now
+  stops with an error instead of being taken as a notes file's name.
+- README rewritten as short bullet points, with new notes on the 403
+  "no projects" error, using the page over an SSH tunnel, moving to a new
+  machine, and the personal-server command.
+- Code: serve(use_login=False) by default; it loads .kafeen-login only
+  with use_login (CLI --login) and exits if no password is set. Tests for
+  each case.
+
+
+2.1.8  2026-12-05  Login, works behind nginx at a sub-path, sizes on the calendar
+-------------------------------------------------
+(Made on the home server as 2.0.14-2.0.16, then merged with 2.1.7.)
+- New: a password for the page. python planner.py --set-password asks
+  for one (any length); with --login (2.1.9) the page opens on a login
+  screen, and a login lasts 30 days in that browser. Log out is in the
+  ⋯ menu. The password is stored only as a salted hash in .kafeen-login
+  next to planner.py (git-ignored). Paired devices keep using their
+  pairing code.
+- Fixed: behind a reverse proxy at a sub-path (nginx serving
+  https://example.com/planner/), the login and the page's requests went
+  to example.com/login and example.com/api. Every link, request (the
+  live /api/events stream and sync status too) and redirect is now
+  relative, so it stays under /planner/. With a login, requests through
+  the proxy are no longer refused for their Host / Origin (the login
+  cookie protects them), and over https (X-Forwarded-Proto) the cookie
+  is Secure.
+- Fixed: on a machine with no screen (a headless Linux box, or over SSH),
+  python planner.py --serve opened a text browser (w3m) that took over
+  the terminal. It now prints the address instead.
+- New: in the Planner, the cards, the planned tasks on the right and Top
+  priorities show a size badge; click it to change the size.
+- Changed: going to the Planner from a project's page, the Planner's
+  other tabs take you back to that page.
+- Code: set_password / load_login / check_password / new_session /
+  session_ok and LOGIN_PAGE in planner.py; make_server(login=...),
+  GET/POST /login, POST /logout, GET /api/session; 401 {login} for any
+  other request without a session (/sync/* keeps its pairing code).
+  has_screen(). app.js: a fetch wrapper sends a 401 to login; every URL
+  relative; state.back; effortBadge, pickEffort.
+
+
 2.1.7  2026-11-21  Refused edits say why again; one Planner
 -------------------------------------------------
 - Fixed: opening a project's page from the drawer while the Planner tab

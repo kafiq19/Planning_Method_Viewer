@@ -1510,11 +1510,14 @@ class TestServer(Base):
             page = r.read()
         self.assertIn(b'src="app.js"', page)
         self.assertIn(b'href="app.css"', page)
-        for path, ctype, inside in (("/app.js", "text/javascript", b"/api/edit"), ("/app.css", "text/css", b"--fz")):
+        for path, ctype, inside in (("/app.js", "text/javascript", b'"api/edit"'), ("/app.css", "text/css", b"--fz")):
             with urllib.request.urlopen(self.url + path) as r:
                 self.assertTrue(r.headers["Content-Type"].startswith(ctype))
                 self.assertEqual(r.headers["Cache-Control"], "no-cache")
-                self.assertIn(inside, r.read())
+                body = r.read()
+                self.assertIn(inside, body)
+                for absolute in (b'"/api/', b'"/login', b'"/logout'):     # relative, so it works under /planner/ (2.1.8)
+                    self.assertNotIn(absolute, body)
 
     def test_page_prints_the_planner(self):
         # 2.0.27: the Planner prints on one landscape page (built by the page, printed through @media print)
@@ -1614,6 +1617,200 @@ class TestServer(Base):
                                 ("subtask", "b", "@P\n- a\n\t- b\n")]:
             code, d = self.post("/api/edit", {"text": text, "line": 2, "op": op, "value": value, "title": "a"})
             self.assertEqual((code, d["text"]), (200, want))
+
+
+class TestLogin(Base):
+    """--set-password and the page's login (2.1.8)."""
+
+    def setUp(self):
+        super().setUp()
+        self.dir = tempfile.TemporaryDirectory()
+        self.file = os.path.join(self.dir.name, ".kafeen-login")
+        self.notes = os.path.join(self.dir.name, "plan.txt")
+        with open(self.notes, "w", encoding="utf-8") as f:
+            f.write("@P\n- a\n")
+        planner.set_password(self.file, "correct horse")
+        self.login = planner.load_login(self.file)
+        self.server = planner.make_server(0, self.notes, host="0.0.0.0", login=self.login)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.dir.cleanup()
+        super().tearDown()
+
+    def ask(self, method, path, body=None, headers=None):
+        """-> (status, headers, body bytes); redirects are not followed."""
+        import http.client
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            c.request(method, path, body, headers or {})
+            r = c.getresponse()
+            return r.status, r.headers, r.read()
+        finally:
+            c.close()
+
+    def log_in(self, password):
+        with unittest.mock.patch("time.sleep"):           # a wrong password waits a second
+            return self.ask("POST", "/login", urllib.parse.urlencode({"password": password}),
+                            {"Content-Type": "application/x-www-form-urlencoded"})
+
+    def test_the_file_keeps_only_a_hash(self):
+        with open(self.file, encoding="utf-8") as f:
+            raw = f.read()
+        self.assertNotIn("correct horse", raw)
+        self.assertEqual(stat.S_IMODE(os.stat(self.file).st_mode) & 0o077, 0)   # readable by its owner only
+        self.assertTrue(planner.check_password(self.login, "correct horse"))
+        self.assertFalse(planner.check_password(self.login, "wrong horse"))
+        self.assertFalse(planner.check_password(self.login, None))
+        with self.assertRaises(ValueError):
+            planner.set_password(self.file, "")
+        self.assertIsNone(planner.load_login(os.path.join(self.dir.name, "missing")))
+
+    def test_sessions_expire_and_cannot_be_forged(self):
+        token = planner.new_session(self.login, now=1000)
+        self.assertTrue(planner.session_ok(self.login, token, now=1001))
+        self.assertFalse(planner.session_ok(self.login, token, now=1000 + planner.LOGIN_DAYS * 86400 + 1))
+        exp, sig = token.split(".")
+        self.assertFalse(planner.session_ok(self.login, f"{int(exp) + 999}.{sig}", now=1001))   # a longer expiry
+        for bad in (None, "", "x", "123", "abc.def"):
+            self.assertFalse(planner.session_ok(self.login, bad))
+        planner.set_password(self.file, "another password")                    # a new password signs everyone out
+        self.assertFalse(planner.session_ok(planner.load_login(self.file), token, now=1001))
+
+    def test_everything_needs_a_login(self):
+        code, headers, _ = self.ask("GET", "/")
+        self.assertEqual((code, headers["Location"]), (303, "login"))            # relative: /planner/ -> /planner/login
+        code, _, body = self.ask("GET", "/login")
+        self.assertEqual(code, 200)
+        self.assertIn(b'type="password"', body)
+        for method, path, body in [("GET", "/api/file", None), ("GET", "/api/session", None), ("GET", "/app.js", None),
+                                   ("POST", "/api/parse", b'{"text": "- a"}'), ("POST", "/api/file", b'{"text": ""}')]:
+            with self.subTest(path=path):
+                code, _, answer = self.ask(method, path, body, {"Content-Type": "application/json"})
+                self.assertEqual((code, json.loads(answer)), (401, {"error": "log in first", "login": True}))
+        with open(self.notes, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "@P\n- a\n")                             # nothing was written
+
+    def test_logging_in_and_out(self):
+        code, _, body = self.log_in("wrong horse")
+        self.assertEqual(code, 401)
+        self.assertIn(b"Wrong password", body)
+        code, headers, _ = self.log_in("correct horse")
+        self.assertEqual((code, headers["Location"]), (303, "./"))
+        cookie = headers["Set-Cookie"]
+        self.assertNotIn("Path=", cookie)                                       # defaults to the folder it was set in
+        self.assertIn("HttpOnly", cookie)
+        self.assertIn("SameSite=Strict", cookie)
+        session = {"Cookie": cookie.split(";")[0]}
+        self.assertEqual(self.ask("GET", "/", None, session)[0], 200)
+        self.assertEqual(self.ask("GET", "/login", None, session)[:2][0], 303)       # already in: back to the page
+        code, _, body = self.ask("GET", "/api/session", None, session)
+        self.assertEqual((code, json.loads(body)), (200, {"login": True}))
+        code, _, body = self.ask("POST", "/api/parse", b'{"text": "@P\\n- a\\n"}', dict(session, **{"Content-Type": "application/json"}))
+        self.assertEqual(code, 200)
+        code, headers, _ = self.ask("POST", "/logout", b"", session)
+        self.assertEqual((code, headers["Location"]), (303, "login"))
+        self.assertIn("Max-Age=0", headers["Set-Cookie"])
+
+    def test_behind_an_https_proxy_at_a_sub_path(self):
+        """nginx: location /planner/ { proxy_pass http://127.0.0.1:8765/; } with Host and X-Forwarded-Proto set."""
+        self.server.shutdown()
+        self.server.server_close()
+        self.server = planner.make_server(0, self.notes, login=self.login)          # loopback only, like plain --serve
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        proxy = {"Host": "khalfeen.com", "X-Forwarded-Proto": "https", "Origin": "https://khalfeen.com"}
+        code, headers, body = self.ask("GET", "/login", None, proxy)
+        self.assertEqual(code, 200)
+        self.assertIn(b'action="login"', body)                                  # posts to /planner/login
+        with unittest.mock.patch("time.sleep"):
+            code, headers, _ = self.ask("POST", "/login", "password=correct+horse",
+                                        dict(proxy, **{"Content-Type": "application/x-www-form-urlencoded"}))
+        self.assertEqual((code, headers["Location"]), (303, "./"))
+        self.assertIn("Secure", headers["Set-Cookie"])
+        session = dict(proxy, Cookie=headers["Set-Cookie"].split(";")[0])
+        code, _, _ = self.ask("POST", "/api/parse", b'{"text": "- a"}', dict(session, **{"Content-Type": "application/json"}))
+        self.assertEqual(code, 200)                                             # the proxy's Host and Origin are fine
+        code, _, _ = self.ask("POST", "/api/parse", b'{"text": "- a"}', dict(proxy, **{"Content-Type": "application/json"}))
+        self.assertEqual(code, 401)                                             # but not without the session
+
+    def test_without_a_password_nothing_changes(self):
+        plain = planner.make_server(0, self.notes)
+        threading.Thread(target=plain.serve_forever, daemon=True).start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{plain.server_address[1]}/api/session") as r:
+                self.assertEqual(json.loads(r.read()), {"login": False})
+        finally:
+            plain.shutdown()
+            plain.server_close()
+
+    def run_serve(self, **kw):
+        """serve() without blocking: returns the `login` it gave make_server and what it printed."""
+        made = {}
+        real = planner.make_server
+
+        def spy(*a, **k):
+            made["server"] = real(*a, **k)
+            made["server"].serve_forever = lambda: None                        # don't block the test
+            return made["server"]
+        with unittest.mock.patch.object(planner, "LOGIN_FILE", self.file), \
+                unittest.mock.patch.object(planner, "make_server", side_effect=spy) as ms, \
+                unittest.mock.patch.object(planner, "has_screen", return_value=False), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            planner.serve(0, self.notes, **kw)
+        made["server"].server_close()
+        return ms.call_args.kwargs["login"], out.getvalue()
+
+    def test_no_password_unless_login_is_asked_for(self):
+        login, out = self.run_serve()                                          # a password is set, but not used
+        self.assertIsNone(login)
+        self.assertIn("Login: off", out)
+        login, out = self.run_serve(use_login=True)
+        self.assertEqual(login, self.login)
+        self.assertIn("Login: on", out)
+
+    def test_login_needs_a_password_set(self):
+        with unittest.mock.patch.object(planner, "LOGIN_FILE", os.path.join(self.dir.name, "none")), \
+                self.assertRaises(SystemExit) as e:
+            planner.serve(0, self.notes, use_login=True)
+        self.assertIn("--set-password", str(e.exception))
+
+    def test_a_network_server_says_whether_it_has_a_password(self):
+        # 2.1.9: --host works without --login (the hub's way, a trusted network), but says so
+        login, out = self.run_serve(host="127.0.0.2")                         # any address but 127.0.0.1
+        self.assertIsNone(login)
+        self.assertIn("add --login for a password", out)
+        login, out = self.run_serve(host="127.0.0.2", use_login=True)
+        self.assertEqual(login, self.login)
+        self.assertIn("with the password can use it", out)
+
+    def test_set_password_from_the_command_line(self):
+        target = os.path.join(self.dir.name, "cli-login")
+        with unittest.mock.patch.object(planner, "LOGIN_FILE", target), \
+                unittest.mock.patch("getpass.getpass", side_effect=["a long password", "a long password"]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            planner.main(["planner.py", "--set-password"])
+        self.assertTrue(planner.check_password(planner.load_login(target), "a long password"))
+        with unittest.mock.patch.object(planner, "LOGIN_FILE", target), \
+                unittest.mock.patch("getpass.getpass", side_effect=["a long password", "not the same"]), \
+                self.assertRaises(SystemExit):
+            planner.main(["planner.py", "--set-password"])
+
+
+class TestHasScreen(unittest.TestCase):
+    def test_no_text_browser_on_a_headless_linux_box(self):
+        with unittest.mock.patch.object(sys, "platform", "linux"):
+            with unittest.mock.patch.dict(os.environ, {}, clear=True):
+                self.assertFalse(planner.has_screen())          # webbrowser would start w3m in the terminal
+            with unittest.mock.patch.dict(os.environ, {"DISPLAY": ":0"}, clear=True):
+                self.assertTrue(planner.has_screen())
+            with unittest.mock.patch.dict(os.environ, {"BROWSER": "firefox"}, clear=True):
+                self.assertTrue(planner.has_screen())
+        with unittest.mock.patch.object(sys, "platform", "darwin"), unittest.mock.patch.dict(os.environ, {}, clear=True):
+            self.assertTrue(planner.has_screen())
 
 
 class TestServerWithFile(TestServer):
@@ -1731,14 +1928,22 @@ class TestCLI(unittest.TestCase):
                 unittest.mock.patch.object(planner, "PROJECTS", os.path.join(d, "Projects")), \
                 unittest.mock.patch.object(planner, "serve") as serve:
             planner.main(["planner.py", "--serve", "--port", "9001"])          # made if it's missing
-            serve.assert_called_once_with(9001, portfolio=planner.PROJECTS, host="127.0.0.1", hub=False, browser=True)
+            serve.assert_called_once_with(9001, portfolio=planner.PROJECTS, host="127.0.0.1", hub=False, browser=True,
+                                          use_login=False)
             self.assertTrue(os.path.isdir(planner.PROJECTS))
             serve.reset_mock()
-            planner.main(["planner.py", "--serve", "--port", "9001", "--host", "0.0.0.0"])
-            serve.assert_called_once_with(9001, portfolio=planner.PROJECTS, host="0.0.0.0", hub=False, browser=True)
+            planner.main(["planner.py", "--serve", "--port", "9001", "--host", "0.0.0.0", "--login"])
+            serve.assert_called_once_with(9001, portfolio=planner.PROJECTS, host="0.0.0.0", hub=False, browser=True,
+                                          use_login=True)
             serve.reset_mock()
             planner.main(["planner.py", "--serve", "--hub", "--no-browser"])              # 2.1.4: as --autostart runs it
-            serve.assert_called_once_with(8765, portfolio=planner.PROJECTS, host="127.0.0.1", hub=True, browser=False)
+            serve.assert_called_once_with(8765, portfolio=planner.PROJECTS, host="127.0.0.1", hub=True, browser=False,
+                                          use_login=False)
+            serve.reset_mock()
+            with self.assertRaises(SystemExit) as e:                           # an unknown option isn't a file name
+                planner.main(["planner.py", "--serve", "--no-login"])
+            self.assertIn("unknown option --no-login", str(e.exception))
+            serve.assert_not_called()
 
     def test_import_defaults_to_the_projects_folder(self):
         with tempfile.TemporaryDirectory() as d, \
@@ -2547,6 +2752,23 @@ class TestHub(Base):                                          # 2.1.1: the sync 
 
     def sha(self, text):
         return planner._sha(text.encode())
+
+    def test_a_login_doesnt_block_paired_devices(self):
+        # 2.1.8: with --login the page needs the password, but /sync/* still takes only the pairing code
+        self.stop()
+        login_file = os.path.join(self.dir.name, ".login")
+        planner.set_password(login_file, "secret")
+        self.server = planner.make_server(0, None, portfolio=self.root, hub=True, login=planner.load_login(login_file))
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        code, state = self.call("/sync/state")
+        self.assertEqual(code, 200)
+        self.assertIn("HDC/backlog.kf", state["files"])
+        self.assertEqual(self.call("/sync/state", code="kfn-wrong")[0], 401)
+        with self.assertRaises(urllib.error.HTTPError) as e:                   # the page's API still needs the login
+            urllib.request.urlopen(self.url + "/api/portfolio")
+        self.assertEqual(e.exception.code, 401)
+        e.exception.close()
 
     def test_setup(self):
         self.assertTrue(self.code.startswith("kfn-"))
