@@ -115,12 +115,13 @@ Every change in the views edits only the bit of text it must. **Undo** is in the
 - **Title:** click it to edit the whole line (`finish proposal (KA) (l) Oct24`). Enter saves, Esc cancels.
 - **Who / Date:** click the cell to change or clear it.
 - **Effort:** click the cell and pick `XS`, `S`, `M`, `L`, `XL` or **None** (type `s`, `m`, `l`, `x` to jump).
-- **Subtask:** click the **+** at the end of a row.
+- **Plan:** click the **Plan** cell and tick one or more days of this week (the period the **Planner** shows), then **Plan**. It writes `>Oct14`, as the Planner does.
+- **Subtask:** click the **+** at the end of a row. **My initials** and **Default effort** fill themselves in unless you type your own `(RT)` or `(m)`.
 - **New task:** **+ Add task**, at the end of each project, under each person, and at the bottom of Timeline and Upcoming.
   - Tab to the **Who**, **Effort** and **Date** fields, or type `(KA) (m) Oct24` in the title.
   - Enter adds it and opens the form again; Esc stops.
   - **My initials** and **Default effort** in **⋯** fill themselves in.
-- **Tab / Shift-Tab** moves title → Who → Effort → Date → next task, saving as you go.
+- **Tab / Shift-Tab** moves title → Who → Effort → Date → Plan → next task, saving as you go. After Enter (or picking an effort) the cell keeps the focus, so Tab carries on from there.
 - **Badges:** effort shows as a small purple badge (hover for points); a bell means a reminder; projects and people show their open points.
 - **Italic dates** come from a parent or subtasks. Hover a `~Q1`-style date for its full range.
 
@@ -213,7 +214,7 @@ Every change in the views edits only the bit of text it must. **Undo** is in the
 - **‹ ›** step; the date between them brings you back to now.
 - **Right side:** what's planned this period, by project, with sizes and points done (`4/16 pts`). Below it, the **Backlog** of unplanned open tasks (click a project's name to fold it).
 - **Column headings** show `3/10 pts` (done / planned and due). Click a heading to copy its tasks, exactly as written, to the clipboard.
-- **To plan:** drag a task onto a column, or click it (or its **Plan** cell) and tick one or more columns, then **Plan**. This writes `>Oct14`, `>wk45`, `>Nov` or `>T3`, so you can also type it.
+- **To plan:** drag a task onto a column, or click it (or its **Plan** cell) and tick one or more columns, then **Plan**. Clicking a task on the calendar also lets you edit its text, pick its size and change its due date (empty clears it), then **Save** (one change, one Undo). The text there leaves out the size, date and plans, since they have their own fields; they stay on the line when you rename it. This writes `>Oct14`, `>wk45`, `>Nov` or `>T3`, so you can also type it.
   - Hold **⌥/Alt** or **Shift** while dropping to plan it there as well.
   - Each planned day gets its own card; the task has one status and its points count once.
   - Drag back to the backlog to unplan. Planning from the backlog drops plans already in the past.

@@ -5,6 +5,29 @@ Newest first. Versions are MAJOR.MINOR.PATCH. Each entry lists what changed
 for people using the tool, then notes for anyone working on the code.
 
 
+2.1.11  2026-12-08  Plan from Projects; edit a calendar card; defaults for subtasks
+-------------------------------------------------
+- New: every task row in Projects (and People, Upcoming) has a Plan cell
+  after Date. Click it and tick days of this week (the period the
+  Planner shows), then Plan. It writes >Oct14, as the Planner does.
+- New: clicking a task on the Planner's calendar (or in its side panel
+  or Top priorities) also lets you edit its text, pick its size and
+  change its due date (empty clears it), beside the days. The text there
+  is the task without its size, date and plans (they have their own
+  fields), and they stay on the line when you rename it. Save (or Enter in the text) makes one change, with
+  one Undo.
+- New: a subtask added with + gets My initials and Default effort from
+  the menu, unless you typed your own (RT) or (m).
+- Fixed: Tab through a row no longer stops after Effort. Enter in a
+  cell, or picking an effort, keeps the focus on that cell, so Tab
+  goes on: title -> Who -> Effort -> Date -> Plan -> next task.
+- Fixed: Esc in a cell's box no longer throws an error in the console.
+- Code: op "fields" (set_fields: text or card, effort, date and plan in
+  one edit); card_text (task dicts' "card");
+  add_with_fields takes def_who / def_effort (only when the line has
+  none); planChange shared by the Plan cell and the Planner; pickMany
+  takes {extra, tab, head, dirty, ok}; colHead has a Plan column.
+
 2.1.10  2026-12-07  README: one server for the hub and the page
 -------------------------------------------------
 - README: a new section under Sync, "One server for everything": run the

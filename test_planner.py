@@ -1136,6 +1136,69 @@ class TestAddWithFields(EditBase):
             with self.subTest(fields=fields), self.assertRaises(planner.EditError):
                 planner.add_with_fields("task", "@P\n- a\n", 1, fields, "P")
 
+    def test_defaults_only_fill_what_the_title_lacks(self):   # 2.1.11: My initials and Default effort on a new subtask
+        text = "@P\n- a\n"
+        out = planner.add_with_fields("subtask", text, 2, {"title": "x", "def_who": "KA", "def_effort": "s"}, "a")
+        self.assertEqual(out, "@P\n- a\n\t- x (KA) (s)\n")
+        out = planner.add_with_fields("subtask", text, 2, {"title": "x (RT) (l) Oct24", "def_who": "KA", "def_effort": "s"}, "a")
+        self.assertEqual(out, "@P\n- a\n\t- x (RT) (l) Oct24\n")
+        out = planner.add_with_fields("subtask", text, 2, {"title": "x (RT)", "def_who": "KA", "def_effort": "s"}, "a")
+        self.assertEqual(out, "@P\n- a\n\t- x (RT) (s)\n")
+        out = planner.add_with_fields("subtask", text, 2, {"title": "x", "def_who": "", "def_effort": "m"}, "a")
+        self.assertEqual(out, "@P\n- a\n\t- x (m)\n")
+        with self.assertRaises(planner.EditError):
+            planner.add_with_fields("subtask", text, 2, {"title": "x", "def_effort": "huge"}, "a")
+
+
+class TestSetFields(EditBase):                       # 2.1.11: op "fields", the Planner's card editor
+    def test_text_effort_and_plan_in_one_edit(self):
+        text = "@P\n- draft (KA) (s) Oct24 >Oct13\n- b\n"
+        out = planner.set_fields(text, 2, {"text": "draft it (KA) Oct24 >Oct13", "effort": "m",
+                                           "plan": {"add": ["Oct15"], "remove": ["Oct13"], "past": False}}, "draft")
+        self.assertEqual(out, "@P\n- draft it (KA) (m) Oct24 >Oct15\n- b\n")
+        self.assertEqual(planner.set_fields(text, 2, {"effort": ""}, "draft"), "@P\n- draft (KA) Oct24 >Oct13\n- b\n")
+        self.assertEqual(planner.set_fields(text, 2, {"text": "draft (KA) (xl) Oct24 >Oct13", "effort": "l"}, "draft"),
+                         "@P\n- draft (KA) (l) Oct24 >Oct13\n- b\n")   # the field wins over a token typed in the text
+        self.assertEqual(planner.set_fields(text, 2, {"date": "Oct30", "effort": "m"}, "draft"),
+                         "@P\n- draft (KA) (m) Oct30 >Oct13\n- b\n")
+        self.assertEqual(planner.set_fields(text, 2, {"date": ""}, "draft"), "@P\n- draft (KA) (s) >Oct13\n- b\n")
+        self.assertEqual(planner.set_fields("@P\n- c\n", 2, {"date": "~Q1"}, "c"), "@P\n- c ~Q1\n")
+
+    def test_refused_as_a_whole(self):
+        text = "@P\n- draft (s)\n"
+        for fields in ({}, {"effort": "huge"}, {"text": ""}, {"text": "x", "plan": "Feb30"}, {"date": "Feb30"}, {"date": 5}, {"title": "x"}, {"effort": 3}, "m"):
+            with self.subTest(fields=fields), self.assertRaises(planner.EditError):
+                planner.set_fields(text, 2, fields, "draft")
+        with self.assertRaises(planner.EditError):
+            planner.set_fields(text, 2, {"effort": "m"}, "other")   # stale view
+
+    def test_card_text_leaves_out_size_date_and_plans(self):
+        text = "@P\n- send to board (KA) (s) Oct24 >Oct14 >Oct16 ^wk42 *Oct23\n- b\n"
+        self.assertEqual(planner.card_text(planner._find(text, 2)), "send to board (KA) ^wk42 *Oct23")
+        self.assertEqual(planner.card_text(planner._find(text, 3)), "b")
+        d = planner.to_data(planner.parse(text))
+        self.assertEqual(d["projects"][0]["projects"][0]["tasks"][0]["card"], "send to board (KA) ^wk42 *Oct23")
+
+    def test_card_puts_size_date_and_plans_back(self):
+        text = "@P\n- send to board (KA) (s) Oct24 >Oct14 >Oct16 ^wk42 *Oct23\n"
+        f = lambda **v: planner.set_fields(text, 2, v, "send to board")
+        self.assertEqual(f(card="send deck (KA, RT) ^wk42 *Oct23"),
+                         "@P\n- send deck (KA, RT) (s) Oct24 >Oct14 >Oct16 ^wk42 *Oct23\n")
+        self.assertEqual(f(card="send deck (KA) ^wk42 *Oct23", effort="l", date=""),
+                         "@P\n- send deck (KA) (l) >Oct14 >Oct16 ^wk42 *Oct23\n")
+        self.assertEqual(f(card="send deck (KA) (m) Oct30 ^wk42 *Oct23"),   # typed in the text: those win
+                         "@P\n- send deck (KA) (m) Oct30 >Oct14 >Oct16 ^wk42 *Oct23\n")
+        self.assertEqual(f(card="send deck (KA) ^wk42 *Oct23", plan={"add": [], "remove": ["Oct16"], "past": False}),
+                         "@P\n- send deck (KA) (s) Oct24 >Oct14 ^wk42 *Oct23\n")
+        self.assertEqual(planner.set_fields("@P\n- a\n", 2, {"card": "b"}, "a"), "@P\n- b\n")
+        for bad in ({"card": ""}, {"card": 5}, {"card": "x", "text": "y"}):
+            with self.subTest(bad=bad), self.assertRaises(planner.EditError):
+                planner.set_fields(text, 2, bad, "send to board")
+
+    def test_over_the_api(self):
+        self.assertEqual(planner.apply_edit("@P\n- a\n", {"op": "fields", "line": 2, "title": "a", "value": {"text": "b", "effort": "xs"}}),
+                         "@P\n- b (xs)\n")
+
 
 class TestAddSubtask(EditBase):
     def test_goes_after_last_subtask_and_its_notes(self):

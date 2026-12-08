@@ -121,7 +121,7 @@ textarea { flex: 1; width: 100%; resize: none; border: 0; outline: 0; padding: 1
 .content > div { max-width: 900px; margin: 0 auto; }
 .when { color: var(--muted); font-weight: normal; font-size: calc(13px * var(--fz)); }
 .count { color: var(--muted); font-weight: normal; font-size: calc(13px * var(--fz)); }
-.sechead, .task { display: grid; grid-template-columns: minmax(0, 1fr) calc(76px * var(--fz)) calc(44px * var(--fz)) calc(172px * var(--fz)) 22px 22px; align-items: center; column-gap: 6px; }
+.sechead, .task { display: grid; grid-template-columns: minmax(0, 1fr) calc(76px * var(--fz)) calc(44px * var(--fz)) calc(172px * var(--fz)) calc(88px * var(--fz)) 22px 22px; align-items: center; column-gap: 6px; }
 .sechead { margin: 20px 0 0; padding: 0 8px 3px; border-bottom: 1px solid var(--line); }
 .sechead:first-child { margin-top: 4px; }
 .sechead h2 { margin: 0; font-size: calc(12px * var(--fz)); font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--muted);
@@ -191,6 +191,16 @@ button.st:disabled { opacity: .5; cursor: wait; }
 .pickbox .mi .ck { width: 1em; color: var(--accent); }
 /* the Planner's plan list: several ticks, then Plan */
 .pickbox.many { min-width: 230px; }
+/* a calendar card (2.1.11): its text on top, then labelled rows for Size and Due, then the plan list */
+.pickbox .pedit { display: flex; flex-direction: column; gap: 8px; padding: 4px 4px 8px; margin-bottom: 2px; border-bottom: 1px solid var(--line); }
+.pickbox .pedit input { box-sizing: border-box; font-size: calc(13px * var(--fz)); padding: 4px 6px; }
+.pickbox .pedit .ptext { width: 100%; min-width: 260px; }
+.pickbox .pfields { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 6px 10px; }
+.pickbox .plab { font-size: calc(11.5px * var(--fz)); color: var(--muted); }
+.pickbox .pedit .pdue { width: calc(150px * var(--fz)); max-width: 100%; }
+.pickbox .psize { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.pickbox .psize button { padding: 1px 6px; font-size: calc(11px * var(--fz)); font-weight: 700; border-radius: 4px; }
+.pickbox .psize button[aria-pressed=true] { background: var(--effort); border-color: var(--effort); color: var(--effort-text); }
 .pickbox.many .mi .ck { width: 14px; height: 14px; flex: none; border: 1.5px solid var(--muted); border-radius: 4px;
   display: inline-flex; align-items: center; justify-content: center; font-size: 10px; line-height: 1; }
 .pickbox.many .mi[aria-selected=true] .ck { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
@@ -295,9 +305,10 @@ button.weff .add { visibility: hidden; color: var(--muted); font-size: calc(11px
   .task .lead { flex: 1 0 100%; }
   .task::before { content: ""; order: 1; width: calc(var(--d, 0) * 28px + 24px); }   /* line details up under the title */
   .task .cell { order: 2; }
-  .task .cell:has(> .add:only-child):not(.sub):not(.plan):not(.more) { display: none; }         /* empty cells take no room */
-  .task .cell.sub, .task .cell.plan { order: 3; margin-left: auto; }
-  .task .cell.plan .add { visibility: visible; }                                     /* the only way to plan without dragging */
+  .task .cell:has(> .add:only-child):not(.sub):not(.more), .task:not(.wrow) .cell.plan:has(> .add:only-child) { display: none; }   /* empty cells take no room */
+  .task .cell.sub, .task.wrow .cell.plan { order: 3; margin-left: auto; }
+  .task.wrow .cell.plan { display: flex; }
+  .task.wrow .cell.plan .add { visibility: visible; }                                /* the Planner's backlog: the only way to plan without dragging */
 }
 
 /* keyboard focus */

@@ -28,7 +28,7 @@ USAGE
   --set-password                       set the password for --serve --login
                                        (kept hashed in .kafeen-login next to planner.py)
                                        The page: tabs Projects / Timeline / People / Upcoming / Week;
-                                       click a task's box, title or Who / Effort / Date / + cells
+                                       click a task's box, title or Who / Effort / Date / Plan / + cells
                                        to edit it (Tab moves between them), + Add task (with Who / Effort /
                                        Date fields) to add tasks one after another, fold any level in Projects,
                                        sort a project's tasks by status from its heading,
@@ -1083,7 +1083,7 @@ def task_data(t, keep=None):
         return None
     sp = t.span()
     d = {
-        "title": t.title, "text": t.text, "raw": getattr(t, "raw", None), "status": t.status, "notable": t.notable, "line": t.line, "path": t.project and t.project.path,
+        "title": t.title, "text": t.text, "card": card_text(t) if t.text is not None else None, "raw": getattr(t, "raw", None), "status": t.status, "notable": t.notable, "line": t.line, "path": t.project and t.project.path,
         "log": [iso(x) for x in t.log()],
         "date_text": t.date_text, "assignees": t.assignees, "notes": [n for n in t.notes if log_of(n) is None],
         "effort": t.effort, "points": t.points,
@@ -2047,11 +2047,66 @@ def add_with_fields(op, text, line, fields, title=None):
         if not isinstance(value, str):
             raise EditError(f"{key} must be text")
         out = edit(out, n, value, _find(out, n).title)
+    for key, edit, has in (("def_who", set_assignees, "assignees"), ("def_effort", set_effort, "effort")):
+        value = fields.get(key)                   # 2.1.11: a default (My initials, Default effort): only if the title has none
+        if value in (None, ""):
+            continue
+        if not isinstance(value, str):
+            raise EditError(f"{key} must be text")
+        t = _find(out, n)
+        if not getattr(t, has):
+            out = edit(out, n, value, t.title)
+    return out
+
+
+def card_text(t):
+    """2.1.11: the task's text as the Planner's card editor shows it: without its effort, date and plan tokens (they
+    have their own fields there) and the spaces before them. Initials, priorities and reminders stay."""
+    out = t.text
+    spans = [t.at[k] for k in ("effort", "date") if t.at[k]] + list(t.at["plans"])
+    for s, e in sorted(spans, reverse=True):
+        out = _drop(out, s, e, 0)
+    return out.strip()
+
+
+def set_fields(text, line, fields, title=None):
+    """Op `fields` (2.1.11, the Planner's card editor): {"card" or "text": ..., "effort": ..., "date": ..., "plan": ...}
+    on one task in one edit (all optional, at least one). `text` replaces the text after the dash as written; `card`
+    replaces it as `card_text` shows it: the effort, date and plans the task had come back (set_effort, set_date,
+    set_plan), unless `effort` / `date` are given or the new text has its own. Then the effort (set_effort; ""
+    clears it), the date (set_date; "" clears it) and the plans (set_plan, any of its values) are set, each on the
+    line as it then reads, so a field overrides the same token typed in the text. If any is refused, the whole edit
+    is refused."""
+    if not isinstance(fields, dict) or not fields or set(fields) - {"text", "card", "effort", "date", "plan"}             or {"text", "card"} <= set(fields):
+        raise EditError("value must be {text or card, effort, date, plan}")
+    out = text
+    if "card" in fields:
+        if not isinstance(fields["card"], str):
+            raise EditError("card must be text")
+        _, was = _task_at(text, line, title)
+        out = set_text(text, line, fields["card"], title)
+        t = _find(out, line)
+        if "effort" not in fields and was.effort and not t.effort:
+            out = set_effort(out, line, was.effort, t.title)
+        if "date" not in fields and was.date_text and not t.at["date"]:
+            out = set_date(out, line, was.date_text, _find(out, line).title)
+        if was.at["plans"]:
+            out = set_plan(out, line, {"add": [was.text[s:e] for s, e in was.at["plans"]]}, _find(out, line).title)
+    for key, edit in (("text", set_text), ("effort", set_effort), ("date", set_date), ("plan", set_plan)):
+        if key not in fields:
+            continue
+        value = fields[key]
+        if not isinstance(value, str) and not (key == "plan" and isinstance(value, dict)):
+            raise EditError(f"{key} must be text")
+        t = _find(out, line) if out is not text else None
+        if value == "" and t is not None and key in ("effort", "date") and not t.at[key]:
+            continue                                   # a card's text already left it out: nothing to clear
+        out = edit(out, line, value, title if t is None else t.title)
     return out
 
 
 EDITS = {"every": set_every, "tick": tick_habit, "priority": set_priority, "notable": set_notable, "delete": delete_task, "text": set_text, "plan": set_plan, "status": set_status, "date": set_date, "effort": set_effort, "assign": add_assignees, "who": set_assignees,
-         "subtask": add_subtask, "task": add_task, "sort": sort_tasks}
+         "subtask": add_subtask, "task": add_task, "sort": sort_tasks, "fields": set_fields}
 
 
 # ---------- the notes file (--serve notes.txt) ----------
@@ -2502,7 +2557,7 @@ def apply_edit(text, req):
         raise EditError(f"unknown edit {req['op']!r} ({', '.join(EDITS)})")
     if isinstance(req["value"], dict) and req["op"] in ("task", "subtask"):
         return add_with_fields(req["op"], text, req["line"], req["value"], req.get("title"))
-    if req["op"] == "plan" and isinstance(req["value"], dict):     # {from, to} or {add, remove, past}: set_plan checks it
+    if req["op"] in ("plan", "fields") and isinstance(req["value"], dict):   # set_plan / set_fields check it
         pass
     elif not isinstance(req["value"], str):
         raise EditError("value must be text")

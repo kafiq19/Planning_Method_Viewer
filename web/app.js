@@ -637,7 +637,7 @@ function editCell(cell, placeholder, initial, apply, wide, fill, tab) {   // fil
   input.onkeydown = e => {
     e.stopPropagation();
     if (e.key === "Enter") { e.preventDefault(); const v = input.value; input.onblur = null; close(); apply(v); }
-    else if (e.key === "Escape") { close(); cell.focus(); }
+    else if (e.key === "Escape") { input.onblur = null; close(); cell.focus(); }   // removing the input blurs it: close once
     else if (e.key === "Tab" && tab) { e.preventDefault(); const v = input.value; input.onblur = null; close(); tab(e.shiftKey ? -1 : 1, v); }
   };
   input.onblur = close;
@@ -707,14 +707,17 @@ function placeBox(cell, box) {                   // drop down from the cell, rig
   if (box.getBoundingClientRect().left < r.left) { box.style.right = "auto"; box.style.left = "0"; }
 }
 /* A list of toggles that stays open: tick as many as you like (click or Space), then Plan (or Enter) applies them all
-   as one change; Esc, Cancel or a click outside changes nothing. `extra`: {text, run}, a button in the footer. */
-function pickMany(cell, label, choices, ticked, apply, extra) {
+   as one change; Esc, Cancel or a click outside changes nothing. Options: `extra` {text, run}, a button in the footer;
+   `tab` (dir, chosen or null if unchanged), so Tab / Shift-Tab apply and move on; `head`, nodes above the list (a
+   calendar card's text and size, 2.1.11) with `dirty()` saying whether they changed; `ok`, the apply button's text. */
+function pickMany(cell, label, choices, ticked, apply, { extra, tab, head, dirty, ok: okText } = {}) {
   const box = h("div", "pickbox many"), on = new Set(ticked);
   box.setAttribute("role", "listbox"); box.setAttribute("aria-label", label); box.setAttribute("aria-multiselectable", "true");
   const close = () => { if (box.isConnected) box.remove(); document.removeEventListener("pointerdown", outside, true); };
   const outside = e => { if (!box.contains(e.target)) close(); };
-  const changed = () => on.size !== ticked.length || ticked.some(v => !on.has(v));
-  const ok = h("button", "ok", "Plan"), cancel = h("button", "ghost", "Cancel");
+  const moved = () => on.size !== ticked.length || ticked.some(v => !on.has(v));
+  const changed = () => moved() || !!(dirty && dirty());
+  const ok = h("button", "ok", okText || "Plan"), cancel = h("button", "ghost", "Cancel");
   const done = () => { close(); if (changed()) apply(choices.map(c => c.value).filter(v => on.has(v))); else cell.focus(); };
   const items = choices.map(({ value, text, note }) => {
     const ck = span("ck"), b = h("button", "mi", ck, text, note ? span("k", note) : "");
@@ -730,21 +733,28 @@ function pickMany(cell, label, choices, ticked, apply, extra) {
   const foot = h("div", "pfoot");
   if (extra) { const x = h("button", "ghost", extra.text); x.onclick = e => { e.stopPropagation(); close(); extra.run(); }; foot.append(x); }
   foot.append(cancel, ok);
-  box.append(h("div", "phead", label), ...items, foot);
+  box.append(...(head || []), h("div", "phead", label), ...items, foot);
   box.onkeydown = e => {
     e.stopPropagation();
-    const i = items.indexOf(document.activeElement);
+    const i = items.indexOf(document.activeElement), typing = e.target.tagName === "INPUT";
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
       items[(i < 0 ? 0 : i + (e.key === "ArrowDown" ? 1 : items.length - 1)) % items.length].focus();
-    } else if (e.key === "Enter" && i >= 0) { e.preventDefault(); done(); }   // Space toggles (the button's own click)
+    } else if (e.key === "Enter" && (i >= 0 || typing)) { e.preventDefault(); done(); }   // Space toggles (the button's own click)
     else if (e.key === "Escape") { e.preventDefault(); close(); cell.focus(); }
+    else if (e.key === "Tab" && tab) {
+      e.preventDefault(); close();
+      tab(e.shiftKey ? -1 : 1, moved() ? choices.map(c => c.value).filter(v => on.has(v)) : null);
+    }
   };
+  box.addEventListener("input", () => { ok.disabled = !changed(); });
   box.addEventListener("focusout", e => { if (!box.contains(e.relatedTarget)) setTimeout(() => { if (!box.contains(document.activeElement)) close(); }); });
-  box.onclick = e => e.stopPropagation();
+  box.onclick = e => { e.stopPropagation(); ok.disabled = !changed(); };   // a size button in `head` changed something
   placeBox(cell, box);
   document.addEventListener("pointerdown", outside, true);
-  (items.find(b => b.getAttribute("aria-selected") === "true") || items[0]).focus();
+  const first = head && box.querySelector("input");
+  if (first) { first.focus(); first.select(); }
+  else (items.find(b => b.getAttribute("aria-selected") === "true") || items[0]).focus();
 }
 function cellButton(cls, label, tip, content, edit) {    // a Who / Effort / Date / + cell: shows its value, click edits it
   const b = h("button", "cell " + cls, ...content);
@@ -1144,9 +1154,10 @@ const BELL = "M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9M10.3 21a1.94 1.94 0 0 0 
 const guides = depth => Array.from({ length: depth }, () => span("g"));
 
 /* one task row: [guides][status][@project][title] | Who | Effort | Date | + ; the last four are click-to-edit cells */
-/* Tab between a row's editable parts: title → Who → Effort → Date → the next row's title (Shift-Tab goes back).
+/* Tab between a row's editable parts: title → Who → Effort → Date → Plan → the next row's title (Shift-Tab goes back).
    `applied` is the edit being saved (or nothing); the views are redrawn after it, so the row is found again by its line. */
-const TAB_ORDER = ["title", "who", "size", "date"];
+const TAB_ORDER = ["title", "who", "size", "date", "plan"];
+const TAB_CELL = { title: ".ttl", who: ".cell.who", size: ".cell.size", date: ".cell.date", plan: ".cell.plan" };
 function findAgain(row) {                         // -> () => the same task's row after a redraw (by line, and which copy)
   const rows = () => [...plannerBody.querySelectorAll(".task")];
   const line = row.dataset.line, nth = rows().filter(r => r.dataset.line === line).indexOf(row);
@@ -1173,15 +1184,30 @@ function taskNode(t, { project = false, span: useSpan = false, depth = 0, date, 
   const lead = h("div", "lead", ...guides(depth), statusBox(t));
   if (project) lead.append(span("proj", "@" + t.project));
   const ttl = span("ttl", t.title);
+  ttl.tabIndex = -1;                                    // focused again after its edit, so Tab goes on to Who
   lead.append(ttl);
   const open = row.open = {};                           // each editable part's editor, so Tab can move between them
   const tabber = kind => (dir, v) => tabTo(row, kind, dir, open[kind].apply(v));
+  const stay = kind => v => {                           // Enter or a pick: save, then focus that part of the row again (2.1.11)
+    const again = findAgain(row);                       // so Tab carries on from there
+    Promise.resolve(open[kind].apply(v)).then(ok => {
+      const r = ok !== false && again(), el = r && r.querySelector(TAB_CELL[kind]);
+      if (el) el.focus();
+    });
+  };
+  row.addEventListener("keydown", e => {               // Tab on a part that isn't being edited: open the next one's editor
+    if (e.key !== "Tab" || e.altKey || e.ctrlKey || e.metaKey || e.target.closest(".task") !== row) return;
+    const kind = TAB_ORDER.find(k => e.target.matches(TAB_CELL[k]));
+    if (!kind) return;
+    e.preventDefault();
+    tabTo(row, kind, e.shiftKey ? -1 : 1);
+  });
   open.title = () => {                                  // edit the task's text
     if (typeof t.text !== "string") {                   // a server started before title editing existed sends no `text`
       state.msg = { text: "To edit a task's text, restart the server (python3 planner.py --serve).", bad: true };
       return showToast();
     }
-    editCell(ttl, "task, like  draft (KA) (m) Oct24", t.text, open.title.apply, false, true, tabber("title"));
+    editCell(ttl, "task, like  draft (KA) (m) Oct24", t.text, stay("title"), false, true, tabber("title"));
   };
   open.title.apply = v => {
     v = v.trim();
@@ -1197,7 +1223,7 @@ function taskNode(t, { project = false, span: useSpan = false, depth = 0, date, 
   const current = t.assignees.join(", ");
   const who = cellButton("who r", "Change initials", current ? `${current}. Click to change (empty removes)` : "Assign: add initials",
     [current ? span("t", current) : ADD()],
-    cell => editCell(cell, "initials: KA, RT (empty removes)", current, open.who.apply, false, false, tabber("who")));
+    cell => editCell(cell, "initials: KA, RT (empty removes)", current, stay("who"), false, false, tabber("who")));
   open.who = () => who.click();
   open.who.apply = v => {
     const next = v.trim().split(/[\s,]+/).filter(Boolean).join(", ");
@@ -1209,7 +1235,7 @@ function taskNode(t, { project = false, span: useSpan = false, depth = 0, date, 
   const size = cellButton("size mid", "Set effort", t.effort ? `effort: ${pts(t.points)}. Click to change` : "Set effort: XS, S, M, L or XL",
     [eff || ADD()],
     cell => pickCell(cell, "Effort", [...EFFORTS.map(([v, n]) => ({ value: v, text: v.toUpperCase(), note: pts(n), badge: true })),
-      { value: "", text: "None" }], t.effort || "", open.size.apply, tabber("size")));
+      { value: "", text: "None" }], t.effort || "", stay("size"), tabber("size")));
   open.size = () => size.click();
   open.size.apply = v => {
     if (v === (t.effort || "")) return;
@@ -1228,7 +1254,7 @@ function taskNode(t, { project = false, span: useSpan = false, depth = 0, date, 
   const tip = [full && (inherited ? `${full} (from its ${sp.how === "parent" ? "parent" : "subtasks"})` : full),
     t.overdue && "overdue", rems.length && "reminder " + rems.join(", "), "click to change"].filter(Boolean).join(" · ");
   const dateCell = cellButton("date r" + (t.overdue ? " late" : "") + (inherited ? " inh" : ""), "Set date", tip, content,
-    cell => editCell(cell, "Oct24, Oct23--26, ~Q1, ~T1 (empty clears)", t.date_text, open.date.apply, false, false, tabber("date")));
+    cell => editCell(cell, "Oct24, Oct23--26, ~Q1, ~T1 (empty clears)", t.date_text, stay("date"), false, false, tabber("date")));
   open.date = () => dateCell.click();
   open.date.apply = v => {
     v = v.trim();
@@ -1242,21 +1268,31 @@ function taskNode(t, { project = false, span: useSpan = false, depth = 0, date, 
     v = v.trim();
     if (!v) return;
     const again = findAgain(row);
-    editTask(t, "subtask", v, null, `Added "${v}" under "${t.title}".`)
+    const dw = store.get("defWho", "").trim(), de = store.get("defEffort", "");   // 2.1.11: My initials and Default effort,
+    const value = dw || de ? { title: v, def_who: dw, def_effort: de } : v;       // unless the subtask has its own
+    editTask(t, "subtask", value, null, `Added "${v}" under "${t.title}".`)
       .then(ok => { const here = again(); if (here) here.open.sub(ok ? "" : v); });   // keep adding; refused: as typed
   }, true);
 
-  if (week) {                                            // the Planner's backlog: a ☆ and a Plan cell instead of + (subtask)
+  // Plan (2.1.11 outside the Planner's backlog): the columns of the period the Planner shows (this week, unless moved)
+  const pl = week || state.data.planner, unit = pl && COLUMN_UNIT[pl.column_kind];
+  const ps = t.plans || [], planShown = ps.length > 1 ? `${t.plan_label} +${ps.length - 1}` : t.plan_label;   // the earliest, and how many more
+  const plan = cellButton("plan r", "Plan", (ps.length ? `Planned for ${t.plan_labels}. ` : "") + (pl ? `Click to plan it for a ${unit} in ${pl.label}` : ""),
+    [ps.length ? span("t", planShown) : week ? span("add", "Plan") : ADD()],
+    cell => pl && planPick(cell, t, pl, { tab: tabber("plan"), apply: stay("plan") }));
+  open.plan = () => plan.click();
+  open.plan.apply = v => {                               // v: the columns ticked (null: unchanged)
+    const c = v && pl && planChange(t, pl, v);
+    if (c) return editTask(t, "plan", c[0], null, `"${t.title}": ${c[1]}.`);
+  };
+
+  if (week) {                                            // the Planner's backlog: a ☆, and no + (subtask)
     row.classList.add("wrow");
     lead.insertBefore(starButton(t, week), ttl);
-    const unit = COLUMN_UNIT[week.column_kind];
-    const ps = t.plans || [], shown = ps.length > 1 ? `${t.plan_label} +${ps.length - 1}` : t.plan_label;   // the earliest, and how many more
-    const plan = cellButton("plan r", "Plan", ps.length ? `Planned for ${t.plan_labels}. Click to plan it for a ${unit} in ${week.label}`
-      : `Plan it for a ${unit} in ${week.label}`, [ps.length ? span("t", shown) : span("add", "Plan")], cell => planPick(cell, t, week));
     row.append(lead, who, size, dateCell, plan, moreCell(t));
     return row;
   }
-  row.append(lead, who, size, dateCell, sub, moreCell(t));
+  row.append(lead, who, size, dateCell, plan, sub, moreCell(t));
   return row;
 }
 
@@ -1354,9 +1390,9 @@ function treeNode(t, depth = 0, key = "") {      // a task and its subtree; a ta
   }
   return h("div", "", row, ...(shut ? [] : [...t.notes.map(n => noteNode(n, depth)), ...t.children.map(c => treeNode(c, depth + 1, key))]));
 }
-function colHead(title, when) {                  // a section heading that also labels the right-hand columns
-  return h("div", "sechead", h("h2", "", title, when && span("when", when)),
-    span("c r", "Who"), span("c mid", "Effort"), span("c r", "Date"), span("c", ""), span("c", ""));
+function colHead(title, when, week) {            // a section heading that also labels the right-hand columns (week: the Planner's backlog, no +)
+  return h("div", "sechead" + (week ? " wrow" : ""), h("h2", "", title, when && span("when", when)),
+    span("c r", "Who"), span("c mid", "Effort"), span("c r", "Date"), span("c r", "Plan"), ...(week ? [] : [span("c", "")]), span("c", ""));
 }
 
 /* folds, remembered per browser: in Projects, sections ("collapsedSections"), projects ("collapsed") and tasks with
@@ -1600,19 +1636,59 @@ const plansIn = (t, c, pl) => (t.plans || []).filter(p => PLAN_RANK[p.kind] <= P
 const inPeriod = (t, pl) => (t.plans || []).filter(p => p.start <= pl.end && p.end >= pl.start)   // earliest first
   .sort((a, b) => a.start < b.start ? -1 : a.start > b.start ? 1 : a.end < b.end ? -1 : a.end > b.end ? 1 : 0);
 function inColumn(t, c, pl) { return plansIn(t, c, pl).length > 0; }   // planned for this column (or a part of it)?
-function planPick(cell, t, pl) {                 // the columns (days, weeks, months, trimesters): tick as many as you like
+/* the plan edit for the columns ticked now (`chosen`, tokens) -> [value, what it does], or null if nothing changes */
+function planChange(t, pl, chosen) {
+  const cols = pl.columns.filter(c => c.ok), head = v => cols.find(c => c.token === v).head;
+  const ticked = cols.filter(c => inColumn(t, c, pl)).map(c => c.token);
+  const add = chosen.filter(v => !ticked.includes(v)), off = ticked.filter(v => !chosen.includes(v));
+  if (!add.length && !off.length) return null;
+  const remove = off.flatMap(v => plansIn(t, cols.find(c => c.token === v), pl).map(p => p.token));
+  const both = xs => xs.length > 1 ? xs.slice(0, -1).join(", ") + " and " + xs[xs.length - 1] : xs[0];
+  const says = [add.length && `planned for ${both(add.map(head))}`, off.length && `taken off ${both(off.map(head))}`].filter(Boolean).join("; ");
+  return [{ add, remove, past: !inPeriod(t, pl).length }, says];   // not planned in this period yet: plans already past go too
+}
+/* The column list for a task: tick the columns (days, weeks, months, trimesters) to plan it for. `full` (a calendar card,
+   2.1.11): the task's text, size and due date too, saved with the plan as one edit (op fields). The text is the
+   server's `card`: the line without its size, date and plans, which have their own fields here (the server puts them
+   back). `tab`, `apply`: from a task row. */
+function planPick(cell, t, pl, { tab, full, apply } = {}) {
   const cols = pl.columns.filter(c => c.ok);
   const ticked = cols.filter(c => inColumn(t, c, pl)).map(c => c.token);
-  const fromBacklog = !inPeriod(t, pl).length;   // not planned in this period yet: plans already past go too
-  const n = (t.plans || []).length, unit = COLUMN_UNIT[pl.column_kind], head = v => cols.find(c => c.token === v).head;
-  const both = xs => xs.length > 1 ? xs.slice(0, -1).join(", ") + " and " + xs[xs.length - 1] : xs[0];
+  const n = (t.plans || []).length, unit = COLUMN_UNIT[pl.column_kind];
+  const opts = { tab, extra: n ? { text: n > 1 ? "Unplan all" : "Unplan", run: () => planTask(t, "", pl, "clear") } : null };
+  let text = null, due = null, size = t.effort || "";
+  const dueWas = t.date_text || "";
+  const short = typeof t.card === "string", textWas = short ? t.card : t.text;   // a server before `card`: the whole line
+  if (full && typeof t.text === "string") {      // a server started before title editing sends no `text`: the plan only
+    text = h("input");
+    text.type = "text"; text.value = textWas; text.placeholder = "task, like  draft report (KA)"; text.setAttribute("aria-label", "Task");
+    const sizes = [...EFFORTS.map(([v, p]) => [v, v.toUpperCase(), pts(p)]), ["", "None", "no size"]].map(([v, label, tip]) => {
+      const b = h("button", "", label);
+      b.type = "button"; b.title = tip; b.setAttribute("aria-pressed", String(v === size));
+      b.onclick = () => { size = v; for (const x of sizes) x.setAttribute("aria-pressed", String(x === b)); };
+      return b;
+    });
+    due = h("input", "pdue");
+    due.type = "text"; due.value = dueWas; due.placeholder = "Oct24, Oct23--26, ~Q1"; due.setAttribute("aria-label", "Due date (empty clears)");
+    text.classList.add("ptext");
+    opts.head = [h("div", "pedit", text, h("div", "pfields",           // labelled rows under the text: Size, Due
+      span("plab", "Size"), h("div", "psize", ...sizes),
+      span("plab", "Due"), due))];
+    opts.dirty = () => (text.value.trim() && text.value.trim() !== textWas) || size !== (t.effort || "") || due.value.trim() !== dueWas;
+    opts.ok = "Save";
+  }
   pickMany(cell, `Plan for: tick one ${unit} or more`, cols.map(c => ({ value: c.token, text: c.head, note: c.today ? "now" : "" })), ticked,
-    chosen => {
-      const add = chosen.filter(v => !ticked.includes(v)), off = ticked.filter(v => !chosen.includes(v));
-      const remove = off.flatMap(v => plansIn(t, cols.find(c => c.token === v), pl).map(p => p.token));
-      const says = [add.length && `planned for ${both(add.map(head))}`, off.length && `taken off ${both(off.map(head))}`].filter(Boolean).join("; ");
-      editTask(t, "plan", { add, remove, past: fromBacklog }, null, `"${t.title}": ${says}.`);
-    }, n ? { text: n > 1 ? "Unplan all" : "Unplan", run: () => planTask(t, "", pl, "clear") } : null);
+    apply || (chosen => {
+      const plan = planChange(t, pl, chosen), fields = {}, v = text && text.value.trim();
+      if (v && v !== textWas) fields[short ? "card" : "text"] = v;
+      if (text && size !== (t.effort || "")) fields.effort = size;
+      if (due && due.value.trim() !== dueWas) fields.date = due.value.trim();
+      if (!Object.keys(fields).length) return plan && editTask(t, "plan", plan[0], null, `"${t.title}": ${plan[1]}.`);
+      if (plan) fields.plan = plan[0];
+      const says = [(fields.card || fields.text) && "changed its text", "effort" in fields && (size ? `size ${size.toUpperCase()}` : "cleared its size"),
+        "date" in fields && (fields.date ? `due ${fields.date}` : "cleared its date"), plan && plan[1]].filter(Boolean).join("; ");
+      return editTask(t, "fields", fields, null, `"${t.title}": ${says}.`);
+    }), opts);
 }
 function pickEffort(cell, t) {                   // the size list (XS … XL, None) under a calendar badge (op effort)
   pickCell(cell, "Effort", [...EFFORTS.map(([v, n]) => ({ value: v, text: v.toUpperCase(), note: pts(n), badge: true })),
@@ -1717,7 +1793,7 @@ function weekItem(cls, t, w, extra, via) {      // a planned task: status, ☆, 
     : via ? "\nDrag to move this day; hold ⌥/Alt or Shift to plan it there as well" : "");
   el.onclick = e => {
     if ($("viewPane").classList.contains("jump") || e.target.closest("button")) return;   // Edit alongside: the click jumps instead
-    e.stopPropagation(); planPick(el, t, w);
+    e.stopPropagation(); planPick(el, t, w, { full: true });   // 2.1.11: its text and size too
   };
   if (due) draggable(el, t, null, true);         // dropped on a column: planned there as well
   else draggable(el, t, via === undefined ? (inPeriod(t, w)[0] || {}).token : via);   // a line, not a card: its first plan here
@@ -1988,10 +2064,7 @@ function vPlanner(d) {
     sideTotal.append(e);
   }
   out.append(h("div", "wtop", days, side));
-  const back = h("div", "wback", colHead("Backlog", `open tasks not planned or due ${where.startsWith("this") || where === "today" ? "" : "in "}${where}`));
-  back.firstChild.classList.add("wrow");
-  back.firstChild.children[4].textContent = "Plan";
-  back.firstChild.children[4].classList.add("r");
+  const back = h("div", "wback", colHead("Backlog", `open tasks not planned or due ${where.startsWith("this") || where === "today" ? "" : "in "}${where}`, true));
   const bgroups = groupsStarFirst(pl.backlog.filter(g => !hidden.has(projKey(g))), pl);
   for (const g of bgroups) {                     // each project folds, as in Projects ("collapsedBacklog"; open while filtering)
     const n = g.tasks.length, [head, shut] = foldHead("collapsedBacklog", (g.folder || "") + "\n" + (g.path || "") + "\n" + g.name, "project",
