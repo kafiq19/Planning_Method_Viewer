@@ -318,6 +318,38 @@ A **hub** (an always-on computer at home) keeps every computer's `Projects` the 
 
 The hub serves the network without a password, so keep it on Tailscale only. Add `--login` to its command if you want one; paired devices aren't affected.
 
+### One server for everything (hub + web page)
+
+The hub can also be the page you open in a browser, including behind nginx. Run **one** server from **one** copy of this folder:
+
+```
+python3 planner.py --serve --no-browser --port 8765 --hub --host 0.0.0.0 --login
+```
+
+- **Paired devices** sync with their pairing code, as before. The password doesn't affect them.
+- **The page** (`http://kafeen-hub:8765`, or nginx at `https://YOUR-SITE/planner/`) asks for the password. Set it once with `--set-password`.
+- **One copy only.** Your projects, sync history (`Projects/.kafeen`) and password (`.kafeen-login`) all live next to this `planner.py`. Don't keep a second copy running.
+- **One port only.** Two servers can't share port 8765. If one takes it, the other silently stops, and the page shows the wrong folder.
+- **To keep it running** (Linux), use a systemd user service, `~/.config/systemd/user/kafeen-hub.service`:
+  ```
+  [Unit]
+  Description=KAFEEN Planner sync hub and web page
+  After=network-online.target
+
+  [Service]
+  ExecStart=/usr/bin/python3 /PATH/TO/planner.py --serve --no-browser --port 8765 --hub --host 0.0.0.0 --login
+  WorkingDirectory=/PATH/TO
+  Restart=on-failure
+  RestartSec=5
+
+  [Install]
+  WantedBy=default.target
+  ```
+  Then `systemctl --user daemon-reload && systemctl --user enable --now kafeen-hub.service`.
+- **After updating the code** (`git pull`): `systemctl --user restart kafeen-hub.service`.
+- **Careful:** `--autostart on --hub` rewrites this file without `--login`. If you run it, add `--login` back.
+- **Moving the hub to another folder:** stop it, copy the whole `Projects/` folder (including the hidden `.kafeen` and `.trash`), point the service at the new copy, and start it. Paired devices keep working, since the address and port are the same.
+
 ### Day to day
 
 - The header pill shows **Synced**, **Syncing…**, **Offline · 3 waiting**, or **Hub**. Point at it for details.

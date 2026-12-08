@@ -5,6 +5,15 @@ Newest first. Versions are MAJOR.MINOR.PATCH. Each entry lists what changed
 for people using the tool, then notes for anyone working on the code.
 
 
+2.1.10  2026-12-07  README: one server for the hub and the page
+-------------------------------------------------
+- README: a new section under Sync, "One server for everything": run the
+  hub and the web page (also behind nginx) as one server with --login,
+  from one copy of the folder; a systemd user service to keep it running;
+  why two servers on port 8765 clash; how to move the hub to another
+  folder.
+
+
 2.1.9  2026-12-07  No password by default; --login turns it on
 -------------------------------------------------
 (Made on the home server as 2.0.17, then merged with 2.1.7.)
