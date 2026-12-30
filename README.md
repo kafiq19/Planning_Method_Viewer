@@ -144,6 +144,7 @@ Every change in the views edits only the bit of text it must. **Undo** is in the
 - **Search** tasks, notes and project names.
 - **Filter** by person or project, or untick **Show done tasks**.
 - A parent stays visible (faded) when one of its subtasks matches. **Clear filters** resets.
+- **Projects** indents each level under its heading, and its columns fit their contents: long titles get the spare width, and in a narrow window the details go under the title.
 - **Folding** (Projects tab): click a heading, a project name, or the arrow beside a task. In People, click the initials. Folds are remembered; a search or filter opens everything.
 - **Edit alongside** (in **⋯**): text and views side by side; clicking a task jumps to its line.
 - **Today** (in **⋯**): follows the real date by itself (*auto*), moving on at midnight. Type a day like `Oct12` to pin it, like `--today`; × or a reload goes back.

@@ -486,6 +486,45 @@ td.name.notable .lead { border-radius: 5px; padding-right: 6px; }
 .subsec { padding: 10px 8px 0; font-size: calc(11.5px * var(--fz)); font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
 .subsec .when { margin-left: 8px; font-weight: 400; letter-spacing: 0; text-transform: none; }
 
+/* the Projects tab (2.1.12): each level is indented under its heading (.lvl), so every arrow sits right of its parent's.
+   The page is 900px wide, or as wide as its titles need when there is room; notes and forms wrap rather than widen it. */
+.lvl { padding-left: 20px; }
+.ptree .fhead h2 { display: flex; flex-wrap: wrap; align-items: baseline; font-size: calc(16px * var(--fz)); font-weight: 700; white-space: normal; overflow: visible; }
+.ptree .fhead h2 .fold { text-align: left; }
+.ptree .fhead h2 .fold svg { flex: none; }
+.ptree h3.ph { flex-wrap: wrap; row-gap: 0; font-size: calc(14px * var(--fz)); }
+.content.fit { display: grid; grid-template-columns: minmax(min(900px, 100%), auto); justify-content: center; align-content: start; }
+.content.fit > div { max-width: none; width: 100%; min-width: 0; margin-left: 0; margin-right: 0; }
+.content.fit > .context, .ptree .note, .ptree .addrow { box-sizing: border-box; width: 0; min-width: 100%; }
+@container (max-width: 480px) { .lvl { padding-left: 14px; } }
+/* below 620px the details go under the title here (the other views do so below 480px, above): the indents need the room */
+@container (max-width: 620px) {
+  .ptree .sechead { grid-template-columns: minmax(0, 1fr); }
+  .ptree .sechead .c { display: none; }
+  .ptree .task { display: flex; flex-wrap: wrap; column-gap: 2px; padding: 2px 8px 4px; }
+  .ptree .task .lead { flex: 1 0 100%; }
+  .ptree .task::before { content: ""; order: 1; width: calc(var(--d, 0) * 28px + 24px); }
+  .ptree .task .cell { order: 2; }
+  .ptree .task .cell:has(> .add:only-child):not(.sub):not(.more) { display: none; }
+  .ptree .task .cell.sub { order: 3; margin-left: auto; }
+  .ptree .task .cell.more { order: 3; }
+}
+@media (hover: hover) {                              /* a heading's hover buttons lie over its right end, so they take no line while hidden */
+  @container (max-width: 620px) {
+    .ptree .sorttasks, .ptree .archdone { position: absolute; right: 4px; bottom: 3px; margin: 0; background: var(--panel); }
+    .ptree .fhead h2 .archdone, .ptree .ph .archdone { right: 32px; margin: 0; }
+  }
+}
+/* one set of columns for the whole tab, each as wide as its content (up to a limit), so the title gets the rest */
+@supports (grid-template-columns: subgrid) {
+  @container (min-width: 620.02px) {
+    .ptree { display: grid; column-gap: 10px;
+      grid-template-columns: minmax(0, 1fr) fit-content(calc(120px * var(--fz))) auto fit-content(calc(240px * var(--fz))) fit-content(calc(170px * var(--fz))) 22px 22px; }
+    .ptree > *, .ptree .lvl > *, .ptree .node > * { grid-column: 1 / -1; }
+    .ptree .lvl, .ptree .node, .ptree .sechead, .ptree .task { display: grid; grid-template-columns: subgrid; column-gap: 10px; }
+  }
+}
+
 /* on hold (2.0.20): greyed (not the pop-ups and editors a row holds) */
 .task.held > :not(.pickbox):not(.editbox), tr.held td, .wcard.held > :not(.pickbox), .wline.held > :not(.pickbox), .hrow.held > :not(.pickbox):not(.editbox) { opacity: .5; }
 .task.held .ttl, .wcard.held .wt, .wline.held .wt { font-style: italic; }

@@ -5,6 +5,21 @@ Newest first. Versions are MAJOR.MINOR.PATCH. Each entry lists what changed
 for people using the tool, then notes for anyone working on the code.
 
 
+2.1.12  2026-12-30  Projects: clearer headings, and columns that use the space
+-------------------------------------------------
+- Changed: in Projects, everything under a heading is indented, level by
+  level (project, section, @group, tasks), so an arrow is always to the
+  right of the heading it belongs to. The top heading is larger.
+- Changed: Who, Effort, Date and Plan are only as wide as what is in
+  them, so titles get the rest, and long dates and plans aren't cut off.
+  On a big screen the page grows past 900px when long titles need it.
+- Changed: in a narrow window (under about 620px) the details go under
+  the title sooner, and a heading's counts wrap instead of being cut.
+- Code: .ptree (the tab), .lvl (one level's contents) and .node (a task's
+  subtree) share one CSS subgrid; .content.fit sizes the page. Browsers
+  without subgrid keep the fixed columns. Page only; no format change.
+
+
 2.1.11  2026-12-08  Plan from Projects; edit a calendar card; defaults for subtasks
 -------------------------------------------------
 - New: every task row in Projects (and People, Upcoming) has a Plan cell

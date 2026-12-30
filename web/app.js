@@ -1109,6 +1109,7 @@ function plannerView() {
   showPlan(state.data.planner, state.tab === "planner" || habitsPage);
   if (archiveYear()) pctl.classList.add("hidden");   // an archive page is one year; no period
   contentBox.classList.toggle("wide", state.tab === "planner" || habitsPage);
+  contentBox.classList.toggle("fit", state.tab === "projects" && !habitsPage);   // as wide as its titles need (2.1.12)
   showCrumbs();
   const tabs = [];
   for (const [id, label] of TABS) {
@@ -1388,7 +1389,7 @@ function treeNode(t, depth = 0, key = "") {      // a task and its subtree; a ta
     row.prepend(tog);
     if (shut) { row.classList.add("shut"); row.querySelector(".lead").append(span("hidden-n", tasksN(n).replace("task", "subtask"))); }
   }
-  return h("div", "", row, ...(shut ? [] : [...t.notes.map(n => noteNode(n, depth)), ...t.children.map(c => treeNode(c, depth + 1, key))]));
+  return h("div", "node", row, ...(shut ? [] : [...t.notes.map(n => noteNode(n, depth)), ...t.children.map(c => treeNode(c, depth + 1, key))]));
 }
 function colHead(title, when, week) {            // a section heading that also labels the right-hand columns (week: the Planner's backlog, no +)
   return h("div", "sechead" + (week ? " wrow" : ""), h("h2", "", title, when && span("when", when)),
@@ -1426,7 +1427,7 @@ function foldHead(name, key, what, label, count) {   // a project or person head
 /* All projects: one heading per project (its folder), which folds everything in it ("collapsedFolders"); inside, its
    tasks by section, and its @ sub-groups with their own fold. A project with no tasks yet still shows, with + Add task. */
 function vAllProjects(d) {
-  const out = h("div"), by = new Map(folioShown().map(f => [f.name, []]));
+  const out = h("div", "ptree"), by = new Map(folioShown().map(f => [f.name, []]));
   for (const sec of d.projects)
     for (const p of sec.projects) {
       const f = p.folder || p.name;
@@ -1449,27 +1450,34 @@ function vAllProjects(d) {
       head.firstChild.append(sortButton({ line: 0, name: null, path: backlog.path }, folder, true));
     out.append(head);
     if (shut) { head.classList.add("shut"); continue; }
+    const body = h("div", "lvl");                 // each level's contents are indented under its heading
+    out.append(body);
     if (!items.length) {                          // no tasks yet: + Add task for the project itself
       const own = d.targets.find(t => t.folder === folder && t.name === folder);
-      out.append(own ? addTaskRow(own) : h("div", "empty", "No tasks yet."));
+      body.append(own ? addTaskRow(own) : h("div", "empty", "No tasks yet."));
       continue;
     }
-    let lastSec = null;
+    let lastSec = null, box = body;
     for (const { sec, p } of items) {
-      if (sec.title && sec !== lastSec) out.append(h("div", "subsec", sec.title, sec.when ? span("when", sec.when) : null));
+      if (sec !== lastSec) {
+        box = body;
+        if (sec.title) body.append(h("div", "subsec", sec.title, sec.when ? span("when", sec.when) : null), box = h("div", "lvl"));
+      }
       lastSec = sec;
+      let into = box;
       const key = folder + "\n" + (sec.title || "") + "\n" + p.name;
       if (p.name !== folder) {                     // an @ sub-group: its own heading and fold
         const effort = p.points.total ? ` · ${p.points.left} of ${pts(p.points.total)} left` : "";
         const [ph, pshut] = foldHead("collapsed", key, "group", [span("at", "@"), p.name], span("count", p.done + "/" + p.total + " done" + effort));
         if (canArchive() && p.done && !d.filtered) ph.append(archiveDoneButton(p));
         if (p.tasks.length > 1 && !d.filtered) ph.append(sortButton(p, "@" + p.name));
-        out.append(ph);
+        box.append(ph);
         if (pshut) continue;
+        box.append(into = h("div", "lvl"));
       }
-      for (const n of p.notes) out.append(noteNode(n, 0));
-      for (const t of p.tasks) out.append(treeNode(t, 0, key));
-      out.append(addTaskRow(p));
+      for (const n of p.notes) into.append(noteNode(n, 0));
+      for (const t of p.tasks) into.append(treeNode(t, 0, key));
+      into.append(addTaskRow(p));
     }
   }
   if (!out.children.length) out.append(d.filtered ? h("div", "empty", "No matching tasks.") : folioWelcome());
@@ -1477,16 +1485,19 @@ function vAllProjects(d) {
 }
 function vProjects(d) {
   if (state.all && state.folio) return vAllProjects(d);
-  const out = h("div");
+  const out = h("div", "ptree");
   for (const sec of d.projects) {
     const [sfold, sshut] = foldButton("collapsedSections", sec.title || "", "section", [sec.title || "Projects"]);
     const head = colHead(sfold, sec.when);
+    if (sec.title) head.classList.add("fhead");    // the top level: stands out from the projects in it
     out.append(head);
     if (sshut) {                                   // folded: just the heading, with how many projects it holds
       head.classList.add("shut");
       head.firstChild.append(span("when", sec.projects.length + (sec.projects.length === 1 ? " project" : " projects")));
       continue;
     }
+    const body = h("div", "lvl");                  // each level's contents are indented under its heading
+    out.append(body);
     for (const p of sec.projects) {
       const effort = p.points.total ? ` · ${p.points.left} of ${pts(p.points.total)} left` : "";
       const label = p.folder && p.folder !== p.name ? [span("at", p.folder + " · @"), p.name] : [span("at", "@"), p.name];
@@ -1494,11 +1505,10 @@ function vProjects(d) {
         span("count", p.done + "/" + p.total + " done" + effort));
       if (canArchive() && p.done && !d.filtered) head.append(archiveDoneButton(p));
       if (p.tasks.length > 1 && !d.filtered) head.append(sortButton(p, p.name === "(no project)" ? p.name : "@" + p.name));
-      out.append(head);
+      body.append(head);
       if (shut) continue;
-      for (const n of p.notes) out.append(noteNode(n, 0));
-      for (const t of p.tasks) out.append(treeNode(t, 0, (sec.title || "") + "\n" + p.name));
-      out.append(addTaskRow(p));
+      body.append(h("div", "lvl", ...p.notes.map(n => noteNode(n, 0)),
+        ...p.tasks.map(t => treeNode(t, 0, (sec.title || "") + "\n" + p.name)), addTaskRow(p)));
     }
   }
   if (!out.children.length) out.append(d.filtered ? h("div", "empty", "No matching tasks.") : welcome());
